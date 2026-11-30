@@ -26637,7 +26637,8 @@ def _session_duration_range(session_item):
     low = _nutrition_number(item.get("duration_min") if item.get("duration_min") is not None else item.get("expected_duration_min"))
     high = _nutrition_number(item.get("duration_max") if item.get("duration_max") is not None else item.get("expected_duration_max"))
     if low is None and high is None:
-        parsed = _parse_duration_minutes(item.get("duration"))
+        exact = _inc178_canonical_exact_seconds(item) if "_inc178_canonical_exact_seconds" in globals() else None
+        parsed = exact / 60 if exact is not None else _parse_duration_minutes(item.get("duration"))
         return (parsed, parsed) if parsed is not None else (None, None)
     if low is None: low = high
     if high is None: high = low
@@ -30721,7 +30722,10 @@ def _nova_inc038_verified_stimulus_exposures(goal, evidence, slot, ledger=None):
     for e in ev:
         if not isinstance(e,dict) or e.get('strong') is not True:continue
         source=str(e.get('activity_truth_source') or e.get('source') or '').upper()
-        if source not in {'DEVICE_LAPS','ICU_INTERVALS_CANONICAL','INTERVALS_NATIVE_INTERVALS'}:continue
+        if source not in {'DEVICE_LAPS','ICU_INTERVALS_CANONICAL','INTERVALS_NATIVE_INTERVALS'}:
+            if not (source=='ICU_RAW_WATTS_30_15' and
+                    _inc178_r13_verified_raw_micro_rank_event(e,evidence,day)):
+                continue
         secs=_rhythm_num(e.get('interval_secs'))
         reps=_rhythm_num(e.get('reps'))
         watts=_rhythm_num(e.get('avg_watts'))
@@ -30780,6 +30784,19 @@ def _v111_select_workout_template(goal, dimension, evidence_ledger=None, trainin
     # A historic credible facet can still be relevant to the goal's breadth,
     # while RECENCY/novelty is strictly bounded to the 28-day candidate window.
     raw_events=list((((evidence_ledger or {}).get("repeatability") or {}).get("events") or []))
+    # INC178 R12: canonical rank-only view. Identical serialized rows are
+    # not independent exposures; ambiguous complete mechanics are not a
+    # novelty penalty. The watt model receives the unmodified original ledger.
+    rank_conflicts=set()
+    _inc140_verified_exposures(evidence_ledger, conflicts_out=rank_conflicts)
+    rank_seen=set(); rank_events=[]
+    for row in raw_events:
+        if not isinstance(row,dict) or str(row.get('activity_id') or '') in rank_conflicts:continue
+        try:key=_nova_inc051_canonical_json(row)
+        except (TypeError,ValueError,OverflowError):continue
+        if key in rank_seen:continue
+        rank_seen.add(key);rank_events.append(row)
+    raw_events=rank_events
     latest_day=None
     for e in raw_events:
         if not isinstance(e,dict):continue
@@ -30814,7 +30831,9 @@ def _v111_select_workout_template(goal, dimension, evidence_ledger=None, trainin
     tempo_ftp_valid=(ftp.get('available') is True
         and str(ftp.get('status') or '').upper() in {'VALID','TEST SUPPORTED'}
         and _v1943_finite(ftp.get('prescription_watts'),80,600) is not None)
-    exposure=_nova_inc038_verified_stimulus_exposures(goal,evidence_ledger,slot,ledger)
+    rank_ledger=dict(evidence_ledger or {})
+    rank_ledger['repeatability']=dict(rank_ledger.get('repeatability') or {},events=raw_events)
+    exposure=_nova_inc038_verified_stimulus_exposures(goal,rank_ledger,slot,ledger)
     specific=('MULTIMINUTE_SPECIFIC' if goal in {'POWER_5','VO2MAX'} else
               'SUSTAINED_SPECIFIC' if goal in {'POWER_20','TIME_TRIAL'} else None)
     reference=(exposure.get('families') or {}).get(specific) or {}
@@ -38246,6 +38265,7 @@ def _v153_preserved_raw(plan, current_dimension):
         "_tl_nova_workout_id": plan.get("nova_workout_id") or plan.get("nova_contract_id"),
         "_tl_nova_workout_library_version": plan.get("nova_workout_library_version") or NOVA_WORKOUT_LIBRARY_VERSION,
         "_tl_prescription_continuity_lock": True,
+        "_tl_nova_template_signature": plan.get("nova_template_signature"),
         "_tl_preserved_original_dimension": original_dim,
     }
 
@@ -43199,7 +43219,11 @@ R188_NEW_ADHERENCE = '''{% if adh.get('schema') == 'V4.9.59-R183-1' %}
 <span>{{ power.get('prescribed_power_low_w')|round|int }}–{{ power.get('prescribed_power_high_w')|round|int }} W PRESCRIBED</span></div>
 {% if power.get('available') and power.get('in_target_reps') is not none %}<div class="v188-explain">{{ power.get('in_target_reps') }}/{{ power.get('prescribed_reps') }} reps in prescribed range. No invented power tolerance.</div>
 {% elif power.get('state') == 'INCOMPLETE_EVIDENCE' %}<div class="v188-explain">Observed power incomplete; in-range percentage unavailable.</div>{% endif %}
-{% else %}<div class="v188-explain">No numeric watt range was prescribed for this workout. Watts above are measured outputs; power-target adherence cannot be scored retrospectively.</div>{% endif %}
+{% else %}
+{% set saved_obs = ((data.quality_intent_reconciliation or {}).by_activity or {}).get(b.activity_id) %}
+{% if saved_obs and saved_obs.archived_workout and saved_obs.reps_in_planned_power_range is defined and saved_obs.activity_id == b.activity_id and saved_obs.workout_id == adh.get('nova_workout_id') %}
+<div class="v188-explain">Saved workout comparison (not a retrospective prescription): {{ saved_obs.reps_in_planned_power_range }}/{{ saved_obs.observed_reps }} reps in the original planned {{ saved_obs.archived_workout.low_watts }}–{{ saved_obs.archived_workout.high_watts }} W range.</div>
+{% else %}<div class="v188-explain">No numeric watt range was preserved in the linked prescription. Watts above are measured outputs; power-target adherence cannot be scored retrospectively.</div>{% endif %}{% endif %}
 </div>
 </div>
 '''
@@ -49666,6 +49690,26 @@ def _v19697_time_label(seconds):
     return f'{minutes} min {remainder} s' if minutes else f'{remainder} s'
 
 
+def _inc178_canonical_exact_seconds(session):
+    """Read only the exact native label of a catalogued interval session.
+
+    No calendar inference, no rounding policy for arbitrary user durations.
+    None means legacy label; an exact label must be bound to its catalog ID,
+    goal and dimension before the compiler or validator can consume it.
+    """
+    if not isinstance(session, dict):
+        return None
+    t = _R19696_LIBRARY_INDEX.get(str(session.get('nova_workout_id') or ''))
+    if (not isinstance(t, dict) or str(t.get('pattern') or '').startswith('ENDURANCE')
+        or session.get('goal_key') != t.get('goal')
+        or session.get('nova_prescription_dimension') not in (t.get('dimensions') or ())
+        or session.get('stimulus_architecture_state') != 'NOVA_CANONICAL_LIBRARY'):
+        return None
+    label = session.get('duration')
+    match = re.fullmatch(r'([1-9][0-9]{0,2}) min ([1-9]|[1-5][0-9]) s', label) if isinstance(label,str) else None
+    return int(match[1])*60+int(match[2]) if match else None
+
+
 def _v19697_session_envelope(session):
     """Pure time accounting. Only already-cleared canonical HARDs get a timeline.
 
@@ -49716,11 +49760,12 @@ def _v19697_session_envelope(session):
         audit.update(state='PREVIOUS_COMPLETENESS_GATE_NOT_PASSED', issues=['R19696_NOT_READY'])
         return s, audit
     core = _v19697_workout_core_seconds(t)
-    duration_min = _parse_duration_minutes(s.get('duration'))
+    exact_seconds = _inc178_canonical_exact_seconds(s)
+    duration_min = exact_seconds / 60 if exact_seconds is not None else _parse_duration_minutes(s.get('duration'))
     if not core or duration_min is None or not math.isfinite(float(duration_min)) or duration_min <= 0:
         audit.update(state='UNASSESSED_DURATION', issues=['MISSING_VALID_SESSION_DURATION'])
         return s, audit
-    total_seconds = round(float(duration_min) * 60)
+    total_seconds = exact_seconds if exact_seconds is not None else round(float(duration_min) * 60)
     if total_seconds > 6 * 3600:
         audit.update(state='UNASSESSED_UNUSUAL_ENVELOPE', issues=['LONG_ENVELOPE_NEEDS_EXPLICIT_PURPOSE'])
         return s, audit
@@ -49815,6 +49860,8 @@ def _v19697_session_envelope(session):
         'blocks':blocks,
         'policy':'UNCHANGED_CANONICAL_WORKOUT + PRESCRIBED_OR_CONSERVATIVE_PREPARATION + NO_NEW_HARD_STIMULUS + AEROBIC_COMPLETION + Z1_COOLDOWN',
     }
+    if exact_seconds is not None:
+        comp['inc178_exact_duration_seconds'] = exact_seconds
     # Validation checkpoints have their own R27 composition and are NOT ours.
     if s.get('session_composition') not in (None, {}) and (s.get('session_composition') or {}).get('schema') != R19697_SCHEMA:
         audit.update(state='EXISTING_COMPOSITION_PRESERVED',issues=['OTHER_AUTHORITY_OWNS_COMPOSITION'])
@@ -50717,16 +50764,29 @@ def _v196910_raw_power_samples(payload):
     if len(ts) != len(watts) or len(ts) < 480 or len(ts) > 60000:
         return None
     readings = {}
+    previous_sec = None
     for t, w in zip(ts, watts):
         try:
             sec = float(t)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(sec) and 0 <= sec <= 21600 and abs(sec - round(sec)) <= .55):
+            continue
+        # INC178 R8: contradictory time order or values for the same
+        # second cannot be silently normalized into measured evidence.
+        if previous_sec is not None and sec < previous_sec:
+            return None
+        previous_sec = sec
+        try:
             val = float(w)
         except (TypeError, ValueError, OverflowError):
             continue
-        if not (math.isfinite(sec) and math.isfinite(val) and 0 <= val <= 1600):
+        if not (math.isfinite(val) and 0 <= val <= 1600):
             continue
-        if 0 <= sec <= 21600 and abs(sec - round(sec)) <= .55:
-            readings[int(round(sec))] = val
+        key = int(round(sec))
+        if key in readings and readings[key] != val:
+            return None
+        readings[key] = val
     if not readings:
         return None
     duration = max(readings) + 1
@@ -50824,6 +50884,13 @@ def _v196910_find_micro_30_15(samples):
     if best is None:
         return None
     _,first,second,between=best
+    # INC178 R7: a selected pair is not a complete two-set activity if
+    # another independently observed full set exists elsewhere in the stream.
+    # Overlapping phase candidates describe the same set, not extra sets.
+    # Leave unsupported multi-set observations to the general RAW observer.
+    if any(all(c[1] <= selected[0] or c[0] >= selected[1]
+               for selected in (first, second)) for c in sets):
+        return None
     repetitions=first[2]
     seq=[];work=[]
     for set_no,grp in enumerate((first,second),1):
@@ -51564,6 +51631,35 @@ R196912_SCHEMA = "V4.9.113-R196.9.12-RAW-30-15-ADHERENCE-1"
 _r196912_adherence_baseline = _v492_execution_quality
 
 
+def _v196912_raw_micro_work_watts(block, expected_per_set):
+    expected_total = expected_per_set * 2
+    # Main-set windows, independent of any Zwift lap segmentation. The full
+    # indexed set/rep matrix must be measured; duplicates and partials fail closed.
+    rows = block.get("work_interval_evidence") or []
+    if not isinstance(rows, list) or len(rows) != expected_total:
+        return None
+    seen = set()
+    watts = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        try:
+            s = int(row.get("set")); r = int(row.get("rep_in_set"))
+            seconds = float(row.get("secs"))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if s not in (1, 2) or not (1 <= r <= expected_per_set) or (s, r) in seen or not math.isfinite(seconds) or abs(seconds-30) > 2:
+            return None
+        seen.add((s, r))
+        w = _num(row.get("watts"))
+        watts.append((s, r, float(w) if w is not None and math.isfinite(w) and w >= 0 else None))
+    if len(seen) != expected_total:
+        return None
+    watts.sort(key=lambda x: (x[0], x[1]))
+    measured = [w for _, _, w in watts]
+    return measured
+
+
 def _v196912_raw_30_15_adherence(block, ledger):
     if not isinstance(block, dict) or not isinstance(ledger, dict):
         return None
@@ -51626,30 +51722,10 @@ def _v196912_raw_30_15_adherence(block, ledger):
             rep.get("reps_per_set") == expected_per_set and
             rep.get("interval_secs") == 30 and rep.get("recovery_secs") == 15):
         return None
-    # Main-set windows, independent of any Zwift lap segmentation. The full
-    # indexed set/rep matrix must be measured; duplicates and partials fail closed.
     rows = block.get("work_interval_evidence") or []
-    if not isinstance(rows, list) or len(rows) != expected_total:
+    measured = _v196912_raw_micro_work_watts(block, expected_per_set)
+    if measured is None:
         return None
-    seen = set()
-    watts = []
-    for row in rows:
-        if not isinstance(row, dict):
-            return None
-        try:
-            s = int(row.get("set")); r = int(row.get("rep_in_set"))
-            seconds = float(row.get("secs"))
-        except (ValueError, TypeError, OverflowError):
-            return None
-        if s not in (1, 2) or not (1 <= r <= expected_per_set) or (s, r) in seen or not math.isfinite(seconds) or abs(seconds-30) > 2:
-            return None
-        seen.add((s, r))
-        w = _num(row.get("watts"))
-        watts.append((s, r, float(w) if w is not None and math.isfinite(w) and w >= 0 else None))
-    if len(seen) != expected_total:
-        return None
-    watts.sort(key=lambda x: (x[0], x[1]))
-    measured = [w for _, _, w in watts]
     known = [w for w in measured if w is not None]
     low = _num(p.get("prescribed_power_low"))
     high = _num(p.get("prescribed_power_high"))
@@ -57090,6 +57166,9 @@ def _v4840_ledger_session_summary(s):
     if isinstance(out, dict) and isinstance(s, dict):
         out['copy_workout_name'] = s.get('copy_workout_name') or _v196934_session_copy_name(s)
         out['copy_workout_name_schema'] = R196938_TITLE_SCHEMA
+        # Carry existing mechanical provenance through R153 continuity.
+        if s.get('nova_template_signature') is not None:
+            out['nova_template_signature'] = s['nova_template_signature']
     return out
 
 
@@ -63222,9 +63301,16 @@ def _nova_r196999_phase_rows(workout):
     if (total is None or total <= 0 or any(x is None or x < 0 for x in durations)
         or abs(sum(durations) - total) > 1):
         return []
+    # INC178 R6: only exact canonical-second compositions use the new
+    # phase labels; historic decimal reports retain their previous display.
+    exact = 'inc178_exact_duration_seconds' in comp
+    if exact and not _nova_inc075_valid_compiled_duration(w):
+        return []
     def mins(seconds):
         if seconds is None:
             return None
+        if exact and seconds == int(seconds):
+            return _v19697_time_label(seconds)
         return f'{seconds / 60:g} min' if seconds % 60 else f'{int(seconds / 60)} min'
     label = {'PREPARATION': 'Warm-up', 'CANONICAL_INTERVALS': 'Main set',
              'AEROBIC_TOPPER': 'Aerobic completion', 'COOLDOWN': 'Cool-down'}
@@ -64430,13 +64516,13 @@ def _nova_inc056_plan_result(owner_user_id, decision, road, evidence_ledger,
         return blocked('MISSING_SCIENTIFIC_DIMENSION')
     if not candidate_count:
         return blocked('NO_CANONICAL_MECHANICS_FOR_SCIENTIFIC_DIMENSION')
-    # Selector receives no fictional availability, date or recovery clearance.
+    # Selector receives the observation date, no fictional availability or recovery clearance.
     # The real science filters (including repeat-exposure and purpose checks)
     # stay in the canonical selection pipeline. No invented substitute on veto.
     try:
         template, audit = _v19699_select_workout_template(
             goal, dimension, evidence_ledger=copy.deepcopy(evidence_ledger or {}),
-            training_definitions=copy.deepcopy(training_definitions), slot={})
+            training_definitions=copy.deepcopy(training_definitions), slot={"date":get_rome_now().date().isoformat()})
     except (TypeError, ValueError, KeyError, AttributeError, IndexError,
             OverflowError, ArithmeticError):
         return blocked('CANONICAL_SELECTOR_FAILED')
@@ -64484,7 +64570,7 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
     """
     plan = _nova_inc056_plan_result(owner_user_id, decision, road,
         evidence_ledger, training_definitions, planning_context,
-        training_state, active_offer)
+        training_state, active_offer, ftp_anchor=ftp_anchor)
     # Reuse the existing scientific-context fingerprint captured at producer
     # time, and the owner seal stamped at final Snapshot composition.
     plan['producer_context_digest'] = _nova_inc051_context_digest({
@@ -66024,13 +66110,22 @@ def _nova_inc075_valid_compiled_duration(workout):
     else:
         comp = w.get('session_composition')
         total = comp.get('total_seconds') if isinstance(comp,dict) else None
+    if isinstance(comp,dict) and 'inc178_exact_duration_seconds' in comp:
+        exact = _inc178_canonical_exact_seconds(w)
+        if (type(comp['inc178_exact_duration_seconds']) is not int or exact is None
+            or comp['inc178_exact_duration_seconds'] != exact or total != exact):
+            return False
     # The athlete-facing duration and the compiled timeline must agree in
     # every goal. Optional only for historic helper fixtures lacking the field;
     # issuer science must still produce actual explicit duration upstream.
     if w.get('duration') is not None:
+        exact_seconds = _inc178_canonical_exact_seconds(w)
+        if exact_seconds is not None and comp.get('inc178_exact_duration_seconds') != exact_seconds:
+            return False
         declared = _parse_duration_minutes(w.get('duration'))
         if (type(total) not in (int,float) or not math.isfinite(total)
-            or declared is None or abs(declared*60-total)>3.1):
+            or (total != exact_seconds if exact_seconds is not None
+                else declared is None or abs(declared*60-total)>3.1)):
             return False
     if not isinstance(tpl,dict) or tpl.get('pattern') not in _INC080_ENDURANCE_PATTERNS:
         return True
@@ -66607,7 +66702,7 @@ def _nova_inc088_scientific_candidate(goal, dimension, evidence_ledger,
         try:
             selected, selection_audit = _v19699_select_workout_template(
                 g,dim,evidence_ledger=copy.deepcopy(evidence_ledger or {}),
-                training_definitions=copy.deepcopy(training_definitions),slot={})
+                training_definitions=copy.deepcopy(training_definitions),slot={"date":(today or get_rome_now().date()).isoformat()})
         except (TypeError,ValueError,KeyError,AttributeError,IndexError,
                 OverflowError,ArithmeticError):
             return None, {'schema':INC088_SCHEMA,'state':'WITHHELD',
@@ -66665,7 +66760,7 @@ def _nova_inc088_scientific_candidate(goal, dimension, evidence_ledger,
 
 def _nova_inc056_plan_result(owner_user_id, decision, road, evidence_ledger,
                              training_definitions, planning_context, training_state,
-                             active_offer):
+                             active_offer, *, ftp_anchor=None):
     """Replace ONLY an unsupported future structure using the original selector.
 
     Preserves the original planning contract: workout=None, no offer,
@@ -66679,7 +66774,11 @@ def _nova_inc056_plan_result(owner_user_id, decision, road, evidence_ledger,
     dim = str(plan.get('dimension') or '').upper()
     future_road, _ = _nova_future_training_context(road, goal)
     candidate, proof = _nova_inc088_scientific_candidate(
-        goal,dim,evidence_ledger,training_definitions,future_road,ftp_anchor=None,
+        # INC178 R9: preflight and native compiler must evaluate the SAME
+        # athlete FTP context. None was previously hard-coded here, so an
+        # otherwise rejected candidate could hide a compilable alternative.
+        # No FTP-only numeric authority: original replay still decides.
+        goal,dim,evidence_ledger,training_definitions,future_road,ftp_anchor=ftp_anchor,
         today=get_rome_now().date())
     out = dict(plan,inc088_selector_preflight=proof)
     if candidate is None:
@@ -66814,7 +66913,7 @@ def _nova_inc091_render_native(tpl, goal, dim, band, ftp_anchor, power_model=Non
     seconds = _nova_quality_template_required_seconds(tpl,dim)
     if (not isinstance(raw,dict) or type(seconds) not in (int,float)
         or not math.isfinite(seconds) or seconds <= 0 or seconds > 6*3600
-        or (seconds % 60) != 0):
+        or seconds != int(seconds)):
         return None
     if not (type(band.get('low_watts')) is int
         and type(band.get('high_watts')) is int
@@ -66830,6 +66929,8 @@ def _nova_inc091_render_native(tpl, goal, dim, band, ftp_anchor, power_model=Non
          'Use free/resistance mode; no watts pass/fail grading applies.'
          if band.get('repeatability_reason') == 'SHORTER_INTERVAL_TRANSFER'
          else 'Completed comparable repetitions support the personal calculated work range below; use free/resistance mode and preserve the original repeat structure.'))
+    if (dim == 'RACE_TRANSFER' and band.get('repeatability_reason') == 'NEW_PRIOR_LOAD_NOT_VERIFIED_LIKE_FOR_LIKE'):
+        main += ' The measured base repetitions support this exploratory range; the race-like lead-in and the combined session have not been verified. No power pass/fail grading.'
     main = main + (' Personal work range (calculated from comparable repeats, '
         f'not an observed single-effort PB): {band["low_watts"]}–{band["high_watts"]} W; '
         'not an execution clearance or pass/fail target.')
@@ -66842,7 +66943,7 @@ def _nova_inc091_render_native(tpl, goal, dim, band, ftp_anchor, power_model=Non
         'intensity_class':('threshold' if str(raw.get('intensity') or '').upper().find('THRESHOLD')>=0 else 'vo2'),
         'stimulus_architecture_state':'NOVA_CANONICAL_LIBRARY',
         'hard_spacing_relevant':True, 'nova_prescription_authority':False,
-        'restriction':'NONE', 'duration':f'{seconds/60:g} min',
+        'restriction':'NONE', 'duration':_v19697_time_label(seconds),
         'power_prescription':copy.deepcopy(band),
         'prescribed_power_low':band['low_watts'],
         'prescribed_power_high':band['high_watts'],
@@ -66907,7 +67008,9 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
         actual_known_window_minutes=None,
         dose_evidence_state=('MEASURED_SHORTER_REPEATS_EXPLORATORY_LONGER_WORK_NOT_VERIFIED'
             if band.get('repeatability_reason') == 'SHORTER_INTERVAL_TRANSFER'
-            else 'ORIGINAL_REPEATED_WORK_REPLAYED'),
+            else ('MEASURED_BASE_REPEATS_EXPLORATORY_RACE_CONTEXT_NOT_VERIFIED'
+                if original.get('dimension')=='RACE_TRANSFER' and band.get('repeatability_reason')=='NEW_PRIOR_LOAD_NOT_VERIFIED_LIKE_FOR_LIKE'
+                else 'ORIGINAL_REPEATED_WORK_REPLAYED')),
         origin_proof=origin,reason_codes=['FUTURE_COMPLETE_DOSE_NOT_EXECUTION_CLEARANCE'],
         execution_authorized=False,not_scheduled=True,not_issued=True,
         adds_calendar_event=False,adds_ledger_row=False,
@@ -66935,6 +67038,8 @@ def _nova_inc091_context_digest(data):
 
 def _nova_inc091_eligible(data,plan,owner_user_id,require_seal=True):
     if not isinstance(data,dict) or not isinstance(plan,dict) or not owner_user_id:
+        return False
+    if 'inc178_reiteration' in plan and not _inc178_reiteration_matches(data,plan):
         return False
     work = plan.get('workout')
     goal = str(plan.get('goal_key') or '')
@@ -66973,7 +67078,9 @@ def _nova_inc091_eligible(data,plan,owner_user_id,require_seal=True):
             or (data.get('nova_decision') or {}).get('goal_key') != goal))):
         return False
     band = work.get('power_prescription') or {}
-    if (dose.get('low_watts') != band.get('low_watts')
+    if (_inc178_conflicting_band_source(data.get('evidence_ledger'),
+            data.get('previous_training_blocks'), band)
+        or dose.get('low_watts') != band.get('low_watts')
         or dose.get('high_watts') != band.get('high_watts')
         or dose.get('source') != band.get('source')
         or _nova_inc083_science_replay(work,data.get('evidence_ledger'),
@@ -67032,7 +67139,10 @@ def _nova_inc051_attest_future_snapshot(data,owner_user_id):
             'outdoor_display':str(outside['display']),
             'total_minutes_example':minutes,
             'read_only':True,'example':False,
-            'detail':f'Fueling for the {minutes:g}-minute complete unscheduled quality. Not day-of clearance.'}
+            'detail':('Fueling for the complete unscheduled quality ('
+                + _v19697_time_label(comp['total_seconds']) + '). Not day-of clearance.'
+                if 'inc178_exact_duration_seconds' in comp else
+                f'Fueling for the {minutes:g}-minute complete unscheduled quality. Not day-of clearance.')}
         plan['context_digest'] = plan['producer_context_digest']
         plan['contract_schema'] = INC091_SCHEMA
         plan['authority_seal'] = _nova_inc051_plan_seal(plan,owner_user_id)
@@ -67069,12 +67179,54 @@ def _nova_r1969104_canonical_card3(data,expected_owner_user_id=None):
         structure=work['main_set'],execution=_nova_r1969102_catalogue_copy(
             plan['workout_id'],plan['goal_key'])['execution'],
         purpose=work['why'],goal_key=plan['goal_key'],
-        personalized_watts=f'{low}–{high} W (derived from comparable repeated work)',
+        personalized_watts=(f'{low}–{high} W (exploratory, not a pass/fail threshold)'
+            if plan.get('dimension')=='RACE_TRANSFER' and power.get('repeatability_reason')=='NEW_PRIOR_LOAD_NOT_VERIFIED_LIKE_FOR_LIKE'
+            else f'{low}–{high} W (derived from comparable repeated work)'),
         power_source=power['source'],phases=phases,
         execution_clearance=plan.get('execution_state'),
         reason=('Complete minimum canonical session duration: '
-            f'{plan["required_window_minutes"]:g} min, including preparation and cool-down. '
+            + (_v19697_time_label(work['session_composition']['total_seconds'])
+                if 'inc178_exact_duration_seconds' in work['session_composition'] else
+                f'{plan["required_window_minutes"]:g} min')
+            + ', including preparation and cool-down. '
             'No calendar date, available time or day-of clearance has been asserted.'))
+
+
+def _inc178_future_c07_row(row, work, owner):
+    """One strict visibility/identity predicate for an already attested future dose.
+
+    This is projection only: no new workout, evidence or authority. A completed,
+    restricted, hidden or foreign chronological occurrence cannot own Card3.
+    """
+    if not isinstance(row,dict) or not isinstance(work,dict) or not owner:
+        return False
+    if (row.get('hidden') is True or row.get('visible') is False
+        or row.get('provisional_quality') is True or row.get('is_race') is True
+        or str(row.get('session_kind') or '').upper() in {'RACE','EVENT'}
+        or str(row.get('restriction') or 'NONE').upper() not in {'NONE',''}
+        or (row.get('owner_user_id') is not None and str(row['owner_user_id']) != str(owner))
+        or (row.get('owner_scope') is not None and row['owner_scope'] != _nova_inc050_owner_scope(owner))
+        or row.get('executed_activity_id') or row.get('fulfilled_at_local')
+        or row.get('completed') is True or row.get('is_completed') is True
+        or str(row.get('prescription_status') or '').upper() in {'FULFILLED','COMPLETED','CANCELLED','SUPERSEDED','WITHDRAWN'}
+        or not _nova_inc075_valid_compiled_duration(row)
+        or not str(row.get('title') or '').strip() or not str(row.get('why') or '').strip()):
+        return False
+    return (_nova_inc110_identical_chronological_dose(row,work)
+        and row.get('power_prescription') == work.get('power_prescription')
+        and row.get('nova_contract_id') == work.get('nova_contract_id'))
+
+
+def _inc178_future_c07_index(data, work, owner):
+    rows=data.get('next_sessions') or []
+    projected=data.get('nova_inc110_chronological_cards')
+    if not isinstance(rows,list):return None
+    for i,row in enumerate(rows[:2]):
+        if not _inc178_future_c07_row(row,work,owner):continue
+        if isinstance(projected,list) and (len(projected)<=i or not _inc178_future_c07_row(projected[i],work,owner)):
+            continue
+        return i
+    return None
 
 
 def _nova_inc091_duplicate_index(data):
@@ -67084,23 +67236,7 @@ def _nova_inc091_duplicate_index(data):
     p = d.get('future_quality_plan') or {}
     owner_id = _nova_inc051_verified_owner_id()
     if not _nova_inc091_eligible(d,p,owner_id):return None
-    work = p['workout']
-    # The same full identity + watt dose + immutable compiler blocks must be
-    # actually VISIBLE in chronological Card 1/2. Mere matching names fail.
-    for i,row in enumerate((d.get('next_sessions') or [])[:2]):
-        if not isinstance(row,dict): continue
-        if (row.get('hidden') is True or row.get('visible') is False
-            or row.get('provisional_quality') is True
-            or row.get('is_race') is True
-            or row.get('nova_workout_id') != work.get('nova_workout_id')
-            or row.get('owner_user_id',str(owner_id)) != str(owner_id)
-            or row.get('power_prescription') != work.get('power_prescription')
-            or row.get('session_composition') != work.get('session_composition')
-            or row.get('main_set') != work.get('main_set')
-            or not _nova_inc075_valid_compiled_duration(row)):
-            continue
-        return i
-    return None
+    return _inc178_future_c07_index(d,p['workout'],owner_id)
 
 
 def _v4891_prepare_snapshot_for_ui(data):
@@ -67506,7 +67642,7 @@ def _nova_inc091_compile_native(tpl, plan, ledger, ftp_anchor, road, power_model
         'intensity_class':'vo2',
         'stimulus_architecture_state':'NOVA_CANONICAL_LIBRARY',
         'hard_spacing_relevant':True,'nova_prescription_authority':False,
-        'restriction':'NONE','duration':f'{seconds/60:g} min',
+        'restriction':'NONE','duration':_v19697_time_label(seconds),
         'power_prescription':copy.deepcopy(band),
         'prescribed_power_low':band['low_watts'],
         'prescribed_power_high':band['high_watts'],
@@ -67806,6 +67942,10 @@ def _nova_inc100_independent_numeric_repeats_for_new_preload(template, work,
                                                             band, event):
     """Recognize numerical *base reps*, never claim new-preload performance.
 
+    R13 candidate extends this proof only to POWER_5/VO2MAX standard
+    race-transfer work with a bounded measured upper work dose. The new
+    race lead-in remains unverified; this extension is not ratified.
+
     R196.7 marks every DURABILITY dose NOT_VERIFIED_FOR_THIS_WORKOUT because
     the aerobic preload is novel. This is appropriate for grading/execution,
     but the R127 original-science issuer incorrectly interprets the flag as
@@ -67821,7 +67961,9 @@ def _nova_inc100_independent_numeric_repeats_for_new_preload(template, work,
     b=band if isinstance(band,dict) else {}
     e=event if isinstance(event,dict) else {}
     try:
-        if (str(w.get('nova_prescription_dimension') or '').upper()!='DURABILITY'
+        dimension=str(w.get('nova_prescription_dimension') or '').upper()
+        if (dimension not in {'DURABILITY','RACE_TRANSFER'}
+            or dimension not in set(t.get('dimensions') or ())
             or str(t.get('goal') or '').upper() not in {'POWER_5','POWER_20','VO2MAX','TIME_TRIAL','POWER_1'}
             or str(t.get('pattern') or '').upper() not in {'STANDARD','SUSTAINED','SHORT_POWER'}
             or str(w.get('nova_workout_id') or '') != str(t.get('id') or '')
@@ -67876,6 +68018,20 @@ def _nova_inc100_independent_numeric_repeats_for_new_preload(template, work,
         tol=min(20.0,max(5.0,template_recovery*.05))
         if actual_recovery>template_recovery+tol:
             return False
+        if dimension=='RACE_TRANSFER':
+            # R13 experimental extension: independent exact base repetitions,
+            # not evidence that the race-like lead-in has been performed.
+            # No new watt formula, no PB/FTP substitution, no increased work
+            # energy at the upper bound. Only POWER_5/VO2MAX for this review.
+            if (t.get('goal') not in {'POWER_5','VO2MAX'}
+                or t.get('pattern')!='STANDARD'
+                or high>obs_watts
+                or high*template_work*template_reps>obs_watts*actual_work*actual_reps
+                or b.get('confidence')!='LOW'
+                or b.get('scoring_policy')!='STRUCTURE_ONLY_POWER_DESCRIPTIVE'
+                or b.get('observed_repeated_work_is_direct_evidence') is not False
+                or b.get('observed_single_best_is_repeatability_proof') is not False):
+                return False
         return True
     except (TypeError,ValueError,KeyError,ArithmeticError,OverflowError,AttributeError):
         return False
@@ -68155,9 +68311,10 @@ def _nova_inc110_chronological_projection(data):
         if _inc161_issued_checkpoint(d, index, row):
             checkpoints.append(index + 1)
             continue
-        if (_nova_inc110_identical_chronological_dose(row, authority)
-            and authority_source in {'ISSUED_CANONICAL',
-                                     'SEALED_FUTURE_UNSCHEDULED'}):
+        if ((authority_source == 'ISSUED_CANONICAL'
+             and _nova_inc110_identical_chronological_dose(row, authority))
+            or (authority_source == 'SEALED_FUTURE_UNSCHEDULED'
+                and _inc178_future_c07_row(row, authority, _nova_inc051_verified_owner_id()))):
             kept.append(str(row.get('nova_workout_id')))
             continue
         display[index] = None  # An unissued slot is not a substitute EASY ride.
@@ -68415,7 +68572,7 @@ def _nova_inc120_intent(decision, roadmap, evidence_ledger=None,
     try:
         template, selector_audit = _v19699_select_workout_template(
             goal, dim, evidence_ledger=evidence_ledger,
-            training_definitions=training_definitions, slot={})
+            training_definitions=training_definitions, slot={"date":get_rome_now().date().isoformat()})
     except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError,
             OverflowError, IndexError):
         return None
@@ -68488,6 +68645,12 @@ def compile_nova_prescription(nova_prescription, *args, **kwargs):
 def _nova_inc120_duplicate_index(data):
     """Card 3 is grey only if a real quality is visible in Card 1 or 2."""
     d = data if isinstance(data, dict) else {}
+    future = d.get('future_quality_plan') or {}
+    owner = _nova_inc051_verified_owner_id()
+    if _nova_inc091_eligible(d, future, owner):
+        # A signed future quality is independent of unrelated calendar HARD.
+        # Keep the Jinja duplicate index aligned with the final C07 projection.
+        return _inc178_future_c07_index(d, future['workout'], owner)
     index = _INC120_BEFORE_DUPLICATE(d)
     if type(index) is int and index in (0, 1):
         return index
@@ -68677,7 +68840,12 @@ def _r142_report_binding(report, owner_id, target=None, prepared=None):
         view = d.get('nova_card3_workout_view') or {}
         if view.get('verified_future_plan'):
             verified_id = view.get('workout_id')
-    if verified_id == plan.get('workout_id') == wid:
+    if target != 'TEMPO' and card == 3 and view.get('verified_offer') is True:
+        offer = d.get('next_quality_offer') or {}
+        if (offer.get('workout_id') == wid
+                and _nova_inc076_seal_ok(offer, d.get('quality_offer_integrity'), owner_id)):
+            binding['archived_workout'] = _inc137_workout_copy(offer)
+    elif verified_id == plan.get('workout_id') == wid:
         binding['archived_workout'] = _inc137_workout_copy(plan)
     return binding
 
@@ -68695,10 +68863,20 @@ def _inc137_workout_copy(plan):
         reps, work_s, recovery_s = template.get('reps'), template.get('work_s'), template.get('recovery_s')
     phases = [[b.get('type'), b.get('duration_seconds', b.get('seconds'))]
               for b in composition.get('blocks') or []]
-    return {'title': work.get('title'), 'pattern': pattern, 'reps': reps,
+    result = {'title': work.get('title'), 'pattern': pattern, 'reps': reps,
             'work_s': work_s, 'recovery_s': recovery_s, 'phases': phases,
             'total_seconds': composition.get('total_seconds'),
-            'low_watts': band.get('low_watts'), 'high_watts': band.get('high_watts')}
+            'low_watts': band.get('low_watts'), 'high_watts': band.get('high_watts'),
+            'power_target_mode': band.get('power_target_mode'),
+            'exploratory': bool(band.get('exploratory') or band.get('non_punitive')
+                or band.get('power_target_mode') in ('EXPLORATORY_RANGE','PROVISIONAL_RANGE'))}
+    if pattern == 'MICRO_30_15':
+        result.update(sets=template.get('sets'), reps_per_set=template.get('reps_per_set'),
+            float_s=template.get('float_s'), set_recovery_s=template.get('set_recovery_s'),
+            reps=band.get('reps'), recovery_s=template.get('float_s'),
+            template_signature=work.get('nova_template_signature'),
+            library_version=work.get('nova_workout_library_version'))
+    return result
 
 
 def _r142_intents(owner_id):
@@ -68947,6 +69125,14 @@ def _r142_card_copy(data):
     templ = _R19696_LIBRARY_INDEX.get(wid)
     required = _nova_quality_template_required_seconds(templ, dim) if templ else None
     required_min = round(required / 60, 1) if required else None
+    c3 = d.get('nova_card3_workout_view') or {}
+    if card == 3 and c3.get('workout_id') == wid:
+        parent = (d.get('next_quality_offer') if c3.get('verified_offer') is True else
+                  d.get('future_quality_plan') if c3.get('verified_future_plan') is True else None)
+        work = (parent or {}).get('workout') or {}
+        if ((parent or {}).get('workout_id') == wid == work.get('nova_workout_id')
+                and _nova_inc075_valid_compiled_duration(work)):
+            required_min = round(work['session_composition']['total_seconds']/60, 1)
     clock = d.get('coach_clock') or {}
     slots = [s for s in clock.get('next_slots') or [] if isinstance(s, dict)]
     learned = _v19699_number(slots[0].get('original_weekday_duration_hint_min'), 1, 360) if slots else None
@@ -69113,18 +69299,29 @@ def r142_quality_intent():
         if kind == 'PLAN' and binding.get('archived_workout'):
             obj['archived_workout'] = binding['archived_workout']
         prior = None
+        reuse_archived_plan = False
         if kind == 'PLAN':
             prior = _inc138_current_plan(_r142_intents(owner), binding['workout_id'],
                                          binding['goal'], report)
             same_choice = (prior and prior.get('local_date') == day
                            and prior.get('daypart') == part
                            and prior.get('minutes') == minutes)
+            if prior and (prior.get('archived_workout') or obj.get('archived_workout')):
+                # INC177: identical slot and dose is a retry, not a new causal
+                # timestamp. Same ID with a different dose is a replacement.
+                old_archive = prior.get('archived_workout')
+                new_archive = obj.get('archived_workout')
+                if old_archive and not new_archive:
+                    raise ValueError('The archived workout cannot be replaced without a verified current workout. Reload your last report.')
+                same_choice = bool(same_choice and old_archive == new_archive)
+                reuse_archived_plan = bool(same_choice and old_archive)
             if (prior and not same_choice and
                 str(request.form.get('overwrite_plan_id') or '') != prior['id']):
                 raise ValueError('This workout is already planned. Confirm that you want to replace its existing planning.')
-        item_id = _r142_write_intent(owner, obj)
+        item_id = prior['id'] if reuse_archived_plan else _r142_write_intent(owner, obj)
         if kind == 'PLAN':
-            _inc138_deactivate_replaced(owner, obj, item_id, get_rome_now())
+            if not reuse_archived_plan:
+                _inc138_deactivate_replaced(owner, obj, item_id, get_rome_now())
             session['inc138_planning_toast'] = {
                 'heading': 'WORKOUT PLANNED SUCCESSFULLY',
                 'detail': ('Your workout is planned for %s · %s. Nova will reassess '
@@ -69576,8 +69773,21 @@ def _r145_quality_intent_observation(owner_id, blocks, now=None, latest_feedback
             continue
         template = archived or _R19696_LIBRARY_INDEX.get(wid)
         if (not template or (not archived and template.get('goal') != goal)
-                or template.get('pattern') not in {'STANDARD', 'SUSTAINED'}):
+                or template.get('pattern') not in {'STANDARD', 'SUSTAINED', 'MICRO_30_15'}):
             continue
+        micro = template.get('pattern') == 'MICRO_30_15'
+        if micro:
+            native = _R19696_LIBRARY_INDEX.get(wid) or {}
+            # No legacy/unarchived intent can acquire a numeric target after execution.
+            if (not archived or native.get('goal') != goal or native.get('pattern') != 'MICRO_30_15'
+                or archived.get('library_version') != NOVA_WORKOUT_LIBRARY_VERSION
+                or archived.get('template_signature') != _v109_template_signature(native)
+                or any(archived.get(k) != native.get(k) for k in
+                       ('sets','reps_per_set','work_s','float_s','set_recovery_s'))
+                or archived.get('sets') != 2
+                or archived.get('reps') != 2 * native.get('reps_per_set', 0)
+                or archived.get('recovery_s') != native.get('float_s')):
+                continue
         saved = _v139_parse_local_dt(entry.get('saved_at_utc'))
         try:
             declared = float(entry.get('minutes'))
@@ -69617,7 +69827,19 @@ def _r145_quality_intent_observation(owner_id, blocks, now=None, latest_feedback
                 or ((latest_feedback or {}).get('activity_id') == activity_id
                     and (latest_feedback or {}).get('structure_status') == 'VERIFIED')
             )
-            if not (source_verified or legacy_verified):
+            if micro:
+                try:
+                    match = _v146_match_plan_block({'nova_workout_id': wid,
+                        'date': entry['local_date'], 'recorded_at_local': entry['saved_at_utc']},
+                        block, allow_fulfilled=False)
+                    verified_micro = _inc095_verified_micro_block(block)
+                except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+                    continue
+                if not (match and match.get('basis') ==
+                        f"VERIFIED_RAW_POWER_2X{native['reps_per_set']}_30_15"
+                        and verified_micro and rep_source == 'ICU_RAW_WATTS_30_15'):
+                    continue
+            elif not (source_verified or legacy_verified):
                 continue
             if rep.get('recovery_observation_complete') is False:
                 continue
@@ -69657,8 +69879,12 @@ def _r145_quality_intent_observation(owner_id, blocks, now=None, latest_feedback
                 result = matches[activity_id]
                 result['archived_workout'] = archived
                 watts = rep.get('watts') or []
+                if micro:
+                    watts = _v196912_raw_micro_work_watts(block, native['reps_per_set']) or []
                 low, high = archived.get('low_watts'), archived.get('high_watts')
-                if (len(watts) == reps and all(type(w) in (int, float) and math.isfinite(w) and w > 0 for w in watts)
+                if (not archived.get('exploratory')
+                        and (not micro or archived.get('power_target_mode') == 'VERIFIED_REPEATED_TARGET')
+                        and len(watts) == reps and all(type(w) in (int, float) and math.isfinite(w) and w > 0 for w in watts)
                         and type(low) in (int, float) and type(high) in (int, float) and 0 < low <= high):
                     result['observed_work_watts'] = watts
                     result['reps_in_planned_power_range'] = sum(low <= w <= high for w in watts)
@@ -70854,7 +71080,7 @@ _INC140_PRIOR_BIND = _r142_report_binding
 _INC140_PRIOR_ATTEST = _nova_inc051_attest_future_snapshot
 
 
-def _inc140_verified_exposures(evidence_ledger, previous_blocks=None):
+def _inc140_verified_exposures(evidence_ledger, previous_blocks=None, *, conflicts_out=None):
     """All currently loaded resolved, independent repeated-work observations.
 
     Dedup by ORIGINAL activity id; never turn saved availability, activity
@@ -70865,13 +71091,40 @@ def _inc140_verified_exposures(evidence_ledger, previous_blocks=None):
     repeatability = ev.get('repeatability')
     src = repeatability.get('events') or [] if isinstance(repeatability, dict) else []
     observations = {}
+    conflicts = set()
+    # INC178 R11: an activity identity is not two independent observations.
+    # Contradictory complete mechanics must not become an order-dependent
+    # novelty veto. Keep the original data untouched; the numeric replay and
+    # named-completion gates still decide independently.
+    def record(aid, observed):
+        if aid in conflicts:
+            return
+        prior = observations.get(aid)
+        mechanics = ('date', 'reps', 'work_seconds', 'recovery_seconds')
+        if prior is not None and any(prior[k] != observed[k] for k in mechanics):
+            conflicts.add(aid)
+            observations.pop(aid, None)
+            return
+        if prior is None or observed['source'] < prior['source']:
+            observations[aid] = observed
+    # INC178 R10: a recovery estimate is not a verified work/recovery
+    # exposure. Use the same explicit completeness contract as INC091.
+    def complete_pairs(row):
+        reps = row.get('reps')
+        count = row.get('recovery_pair_count')
+        expected = row.get('recovery_pair_expected')
+        return (type(reps) is int and reps > 1
+                and row.get('recovery_observation_complete') is True
+                and type(count) is int and type(expected) is int
+                and count == expected == reps - 1)
     for row in src if isinstance(src, list) else []:
         if not isinstance(row, dict):
             continue
         origin = str(row.get('activity_truth_source') or row.get('source') or '').upper()
         aid = str(row.get('activity_id') or '')
         if (not aid or origin not in INC140_TRUST_SOURCES or
-            row.get('activity_truth_status') != 'RESOLVED' or row.get('strong') is not True):
+            row.get('activity_truth_status') != 'RESOLVED' or row.get('strong') is not True
+            or not complete_pairs(row)):
             continue
         observation = row
         try:
@@ -70883,16 +71136,16 @@ def _inc140_verified_exposures(evidence_ledger, previous_blocks=None):
             continue
         if not (reps > 1 and all(math.isfinite(v) and v > 0 for v in (work, rest))):
             continue
-        observations[aid] = {'date': when.isoformat(), 'activity_id': aid,
+        record(aid, {'date': when.isoformat(), 'activity_id': aid,
             'source': origin, 'reps': reps, 'work_seconds': work,
-            'recovery_seconds': rest, 'observation': 'VERIFIED_STRUCTURE_NOT_ADHERENCE'}
+            'recovery_seconds': rest, 'observation': 'VERIFIED_STRUCTURE_NOT_ADHERENCE'})
     # Older or differently serialized exports may have the verified source
     # under Previous Training Blocks, exactly like an ordinary current event.
     for block in previous_blocks or []:
         if not isinstance(block, dict) or block.get('quality_relevant') is not True:
             continue
         aid = str(block.get('activity_id') or '')
-        if not aid or aid in observations:
+        if not aid:
             continue
         origin_truth = block.get('activity_truth') or {}
         rep = block.get('repeatability') or {}
@@ -70904,7 +71157,9 @@ def _inc140_verified_exposures(evidence_ledger, previous_blocks=None):
             or origin not in INC140_TRUST_SOURCES
             or str(rep.get('source') or '').upper() != origin):
             continue
-        if rep.get('recovery_observation_complete') is False:
+        if (not complete_pairs(rep)
+            or (rep.get('activity_id') is not None and str(rep['activity_id']) != aid)
+            or (rep.get('date') is not None and str(rep['date'])[:10] != str(block.get('date') or '')[:10])):
             continue
         try:
             when = date.fromisoformat(str(block.get('date') or '')[:10])
@@ -70915,10 +71170,22 @@ def _inc140_verified_exposures(evidence_ledger, previous_blocks=None):
             continue
         if reps <= 1 or not all(math.isfinite(v) and v > 0 for v in (work, rest)):
             continue
-        observations[aid] = {'date': when.isoformat(), 'activity_id': aid,
+        record(aid, {'date': when.isoformat(), 'activity_id': aid,
             'source': origin, 'reps': reps, 'work_seconds': work,
-            'recovery_seconds': rest, 'observation': 'VERIFIED_STRUCTURE_NOT_ADHERENCE'}
+            'recovery_seconds': rest, 'observation': 'VERIFIED_STRUCTURE_NOT_ADHERENCE'})
+    if isinstance(conflicts_out, set):
+        conflicts_out.update(conflicts)
     return sorted(observations.values(), key=lambda e:(e['date'],e['activity_id']),reverse=True)
+
+
+def _inc178_conflicting_band_source(evidence_ledger, blocks, band):
+    # Reject a contradictory identity as the actual source of a proposed dose.
+    aid = str((band or {}).get('activity_id') or '') if isinstance(band, dict) else ''
+    if not aid:
+        return False
+    conflicts = set()
+    _inc140_verified_exposures(evidence_ledger, blocks, conflicts_out=conflicts)
+    return aid in conflicts
 
 
 def _inc140_candidate_replay(evidence_ledger, blocks, workout_id, snapshot_date):
@@ -71256,6 +71523,11 @@ def _inc143_ui_guard(data,ui):
     if not identity:return ui
     evidence=_inc143_recent_named_completion(data,identity)
     if not evidence:return ui
+    plan=(data or {}).get('future_quality_plan') or {}
+    if (card.get('verified_future_plan') is True and plan.get('workout_id')==identity
+            and _inc178_reiteration_matches(data,plan)
+            and _nova_inc091_eligible(data,plan,_nova_inc051_verified_owner_id())):
+        return ui
     # Do not mutate persisted science or propose the next-ranked catalogue
     # session. Merely remove the misleading duplicate future Card3 display.
     output=dict(ui)
@@ -71682,6 +71954,12 @@ def _inc147_canonical_card_projection(data, base):
             and isinstance(plan.get('fueling'), dict)
             and plan['fueling'].get('workout_id') == canonical['workout_id']
             and plan['fueling'].get('display')):
+            if _inc178_reiteration_matches(raw,plan):
+                receipt=plan['inc178_reiteration']
+                purpose=('Consolidation hypothesis: identical measured repetitions with lower work energy '
+                         f"({receipt['planned_work_kj_upper']:g} kJ upper vs {receipt['observed_work_kj']:g} kJ observed). "
+                         'Not execution clearance.')
+                canonical=dict(canonical,purpose=purpose,reason=purpose+' '+str(canonical.get('reason') or ''))
             view = dict(base)
             view['nova_card3_workout_view'] = canonical
             view['quality_direction_fuel'] = copy.deepcopy(plan['fueling'])
@@ -71698,8 +71976,9 @@ def _inc147_canonical_card_projection(data, base):
             # Legacy INC120 sometimes marks ANY chronological HARD workout as
             # a Card3 duplicate. C07 allows this ONLY for precisely the SAME
             # fully compiled canonical quality, including its wattage/phases.
-            strict_c07 = next((i for i, row in enumerate((raw.get('next_sessions') or [])[:2])
-                if _nova_inc110_identical_chronological_dose(row, plan.get('workout'))), None)
+            strict_c07 = _inc178_future_c07_index(view, plan.get('workout'),
+                _nova_inc051_verified_owner_id())
+            view['quality_fuel_chronological_card'] = strict_c07
             if strict_c07 not in (0, 1):
                 view['inc120_quality_duplicate_card'] = None
                 view['inc120_quality_placement'] = 'CARD3_SIGNED_FUTURE_QUALITY'
@@ -71828,7 +72107,7 @@ def _inc145_has_personal_watts(card):
     return _INC146_PRIOR_HAS_WATTS({'personalized_watts': shown})
 
 
-def _inc146_retry_reason(plan, ledger, evidence_ledger, snapshot_day):
+def _inc146_retry_reason(plan, ledger, evidence_ledger, snapshot_day, owner_user_id=None):
     """Only evidence and the original producer, never a new science ranking."""
     if not isinstance(plan, dict):
         return 'NO_CANONICAL_PROPOSAL', None
@@ -71850,6 +72129,12 @@ def _inc146_retry_reason(plan, ledger, evidence_ledger, snapshot_day):
             and _nova_r196999_finite(band.get('low_watts')) is not None
             and _nova_r196999_finite(band.get('high_watts')) is not None):
         return 'INCOMPLETE_SCIENTIFIC_DOSE', None
+    scoped = _INC165_OWNER_BLOCKS.get()
+    blocks = (scoped[1] if isinstance(scoped, tuple) and len(scoped) == 2
+              and owner_user_id is not None and scoped[0] == str(owner_user_id)
+              and isinstance(scoped[1], tuple) else ())
+    if _inc178_conflicting_band_source(evidence_ledger, blocks, band):
+        return 'CONFLICTING_OBSERVED_DOSE_SOURCE', None
     exposure = _inc140_candidate_replay(evidence_ledger, None, wid, snapshot_day)
     if exposure.get('blocks_future_card'):
         return 'RECENT_VERIFIED_SAME_STRUCTURE', exposure
@@ -71870,6 +72155,49 @@ INC150_SCHEMA = 'NOVA-INC150-PRIOR-EXPOSURE-SELECTOR-CONTEXT-1'
 # blocks to pre-selection. This is NOT a new data fetch, database write or
 # cross-request cache. All existing structural truth checks remain in INC140.
 _INC165_OWNER_BLOCKS = ContextVar('nova_inc165_owner_recent_blocks', default=None)
+
+
+def _inc178_nominal_reiteration_witness(tpl, evidence_ledger, day, dimension, observed_date):
+    """OFFLINE hypothesis: identical measured micro mechanics at lower work energy.
+    This is not evidence of recovery, adaptation, or clearance. No new watts.
+    """
+    if not isinstance(tpl, dict) or tpl.get('pattern') != 'MICRO_30_15':
+        return None
+    b = _inc095_micro_band(tpl, evidence_ledger, day, dimension)
+    if not b or b.get('activity_date') != observed_date:
+        return None
+    if not (b['high_watts'] < b['observed_repeated_avg_watts']
+            and b['planned_set_recovery_seconds'] == b['observed_set_recovery_seconds']):
+        return None
+    n = b['reps'] * b['work_seconds']
+    return {'schema':'INC178-EXPERIMENTAL-NOMINAL-CONSOLIDATION-1',
+            'purpose':'CONSOLIDATE_IDENTICAL_MEASURED_REPEATS_AT_LOWER_WORK_ENERGY',
+            'workout_id':tpl['id'], 'activity_id':b['activity_id'],
+            'observed_date':observed_date, 'as_of_date':day,
+            'observed_work_kj':round(b['observed_repeated_avg_watts']*n/1000,3),
+            'planned_work_kj_upper':round(b['high_watts']*n/1000,3),
+            'low_watts':b['low_watts'], 'high_watts':b['high_watts'],
+            'execution_clearance':False, 'scientific_purpose_ratified':False}
+
+
+def _inc178_reiteration_matches(data, plan):
+    """Recompute the receipt, never accept a flag from a client or old report."""
+    if not isinstance(data,dict) or not isinstance(plan,dict): return False
+    receipt=plan.get('inc178_reiteration')
+    if not isinstance(receipt,dict): return False
+    wid=plan.get('workout_id'); tpl=_R19696_LIBRARY_INDEX.get(wid)
+    day=_inc143_snapshot_day(data)
+    if day is None or receipt.get('as_of_date') != day.isoformat(): return False
+    named=_inc143_recent_named_completion(data,wid)
+    if not named: return False
+    road,_=_nova_future_training_context(data.get('adaptive_roadmap'),plan.get('goal_key'))
+    if plan.get('dimension') != (road.get('scientific_progression') or {}).get('dimension'): return False
+    if _nova_inc079_explicit_injury_restriction(data.get('planning_context')): return False
+    if _inc140_report_replay(data,wid,day.isoformat()).get('blocks_future_card'): return False
+    expected=_inc178_nominal_reiteration_witness(tpl,data.get('evidence_ledger'),day.isoformat(),plan.get('dimension'),named['observed_date'])
+    band=(plan.get('workout') or {}).get('power_prescription') or {}
+    return (expected is not None and receipt==expected and
+            all(band.get(k)==expected[k] for k in ('activity_id','low_watts','high_watts')))
 
 
 def _inc150_preselection_exposures(goal, dimension, ledger, evidence_ledger, snapshot_day,
@@ -71953,6 +72281,24 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
         _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
     if not isinstance(first, dict) or skip:
         return first
+    # INC178 OFFLINE: allow a bounded second pass only on exact measured
+    # micro evidence and only when the original preflight exhausted options.
+    reiterations = {}
+    if ((first.get('inc088_selector_preflight') or {}).get('reason') == 'ORIGINAL_SELECTOR_EXHAUSTED'
+            and first.get('status') == 'PLANNING_BLOCKED'):
+        for item in historic_audit:
+            wid=item['workout_id']
+            if wid in inherited or item['reason']!='RECENT_NAMED_ACTIVITY_SELECTION_CAUTION': continue
+            witness=_inc178_nominal_reiteration_witness(_R19696_LIBRARY_INDEX.get(wid),
+                evidence_ledger,today,dim,item['observed_dates'][0])
+            if witness: reiterations[wid]=witness
+        if reiterations:
+            token=_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(inherited | (set(historic)-set(reiterations))))
+            try: second=original()
+            finally: _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+            if isinstance(second,dict) and second.get('workout_id') in reiterations:
+                first=dict(second,inc178_reiteration=reiterations[second['workout_id']])
+                historic={k:v for k,v in historic.items() if k not in reiterations}
     eligible = {str(t['id']) for t in _NOVA_WORKOUT_LIBRARY
                 if t.get('goal') == goal and dim in set(t.get('dimensions') or ())
                 and not t.get('adaptive_only')}
@@ -71962,8 +72308,14 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
     attempted = []
     plan = first
     for trial in range(len(eligible) + 1):
-        issue, proof = _inc146_retry_reason(plan, ledger, evidence_ledger, today)
+        issue, proof = _inc146_retry_reason(plan, ledger, evidence_ledger, today, owner_user_id)
         wid = str((plan or {}).get('workout_id') or '') if isinstance(plan, dict) else ''
+        if (issue == 'RECENT_NAMED_COMPLETION_REQUIRES_DISTINCT_SCIENCE'
+                and wid in reiterations and plan.get('inc178_reiteration') == reiterations[wid]
+                and _inc178_reiteration_matches({'microcycle_ledger':ledger,
+                    'inc140_snapshot_date':today,'adaptive_roadmap':road,
+                    'evidence_ledger':evidence_ledger,'planning_context':planning_context},plan)):
+            issue=None
         if issue is None:
             result = dict(plan)
             # The INC140 receipt is recorded here, before the original
@@ -72024,7 +72376,7 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
         'watt_target_fabricated': False, 'mechanical_proof_inferred_from_name': False}
     failed['inc146_coverage'] = {
         'schema': INC146_SCHEMA, 'state': 'PRODUCER_COVERAGE_FAILED_NO_GO',
-        'goal_key': goal, 'reason': (_inc146_retry_reason(plan, ledger, evidence_ledger, today)[0]
+        'goal_key': goal, 'reason': (_inc146_retry_reason(plan, ledger, evidence_ledger, today, owner_user_id)[0]
                                if isinstance(plan,dict) else 'NO_SCIENTIFIC_CANDIDATE'),
         'reselection_count': len(attempted),
         'attempted_candidate_ids': [p['workout_id'] for p in attempted],
@@ -72034,6 +72386,53 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
     return failed
 
 
+INC178_CARD2_ONLY_SCHEMA = 'NOVA-INC178-CARD2-INDEPENDENT-ATTESTED-1'
+
+
+def _inc178_card2_detached_valid(data, plan, owner, *, producer_request=False):
+    """Verify the detached Tempo advisory, never a Card3 or execution offer."""
+    if not isinstance(data, dict) or not isinstance(plan, dict) or not owner:
+        return False
+    dec = data.get('nova_decision') or {}
+    road = data.get('adaptive_roadmap') or {}
+    goal = str(dec.get('goal_key') or road.get('goal_key') or '').upper()
+    future_road, question = _nova_future_training_context(road, goal)
+    dimension = str((future_road.get('scientific_progression') or {}).get('dimension')
+                    or dec.get('dimension') or '').upper()
+    if (plan.get('schema') != INC178_CARD2_ONLY_SCHEMA
+        or plan.get('status') != 'CARD2_ONLY_NOT_CLEARED'
+        or plan.get('inc132_dual_schema') != INC132_DUAL_SCHEMA
+        or plan.get('goal_key') != goal or plan.get('dimension') != dimension
+        or plan.get('inc157_future_training_question') != question
+        or plan.get('owner_scope') != _nova_inc050_owner_scope(owner)
+        or data.get('future_quality_owner_scope') != plan.get('owner_scope')
+        or not plan.get('context_digest')
+        or plan.get('context_digest') != _nova_inc091_context_digest(data)
+        or plan.get('workout_id') is not None or plan.get('workout') is not None
+        or plan.get('execution_authorized') is not False
+        or plan.get('not_issued') is not True or plan.get('not_scheduled') is not True
+        or plan.get('adds_calendar_event') is not False or plan.get('adds_ledger_row') is not False
+        or _nova_inc079_explicit_injury_restriction(data.get('planning_context'))
+        or not _inc132_validate_integrative(data, plan, owner, producer_request=producer_request)):
+        return False
+    tempo = plan.get('inc132_integrative') or {}
+    fuel = tempo.get('fueling') or {}
+    if (not isinstance(fuel, dict) or fuel.get('workout_id') != tempo.get('workout_id')
+        or not fuel.get('display') or not fuel.get('outdoor_display')
+        or fuel.get('total_minutes_example') != tempo.get('duration_minutes')
+        or fuel.get('source') != 'EXACT_COMPILED_INTEGRATIVE_TEMPO_DURATION'
+        or fuel.get('read_only') is not True or fuel.get('execution_authorized') is not False
+        or fuel.get('is_scheduled') is not False):
+        return False
+    # Same existing server-owned HMAC primitive; a detached advisory is never
+    # signed as an INC091 or INC056 Card3. No re-signing on read.
+    try:
+        seal = _nova_inc051_plan_seal(plan, owner)
+        return bool(seal and hmac.compare_digest(str(plan.get('authority_seal') or ''), seal))
+    except (TypeError, ValueError):
+        return False
+
+
 def _nova_inc051_attest_future_snapshot(data, owner_user_id):
     """Record an honest release gate *after* normal original issuer checks.
 
@@ -72041,6 +72440,7 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
     It is deliberately visible in QA so a pending/blank card cannot pass the
     acceptance test simply because the HTML contains three article elements.
     """
+    proposed = None
     if isinstance(data, dict):
         proposed = data.get('future_quality_plan')
         if isinstance(proposed, dict):
@@ -72050,9 +72450,45 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
                 or (question is not None and (proposed.get('dimension') != question['dimension']
                     or (data.get('nova_decision') or {}).get('goal_key') != question['goal_key']))):
                 data['future_quality_plan'] = None
+                proposed = None  # changed scientific question invalidates both
+    # Only a current producer context may survive the specific issuer failure.
+    expected_digest = (_nova_inc091_context_digest(data) if isinstance(proposed, dict)
+        and proposed.get('schema') == INC091_SCHEMA else _nova_inc051_context_digest(data))
+    can_detach = bool(isinstance(proposed, dict) and expected_digest
+        and proposed.get('schema') in {INC091_SCHEMA, INC056_SCHEMA}
+        and proposed.get('producer_context_digest') == expected_digest
+        and proposed.get('owner_scope') == _nova_inc050_owner_scope(owner_user_id)
+        and data.get('future_quality_owner_scope') == proposed.get('owner_scope')
+        and owner_user_id and has_request_context()
+        and _nova_inc051_verified_owner_id() == str(owner_user_id)
+        and getattr(request, 'endpoint', None) == 'analyze'
+        and str(getattr(request, 'form', {}).get('qa_mode') or '').upper() not in {'LIVE','PYTHON'}
+        and not getattr(g, 'r169_qa_target_user_id', None))
     result = _INC146_PRIOR_ATTEST(data, owner_user_id)
     if not isinstance(data, dict) or not owner_user_id:
         return result
+    if can_detach and data.get('future_quality_plan') is None:
+        # INC132 has already validated and fueled its own branch in the
+        # original attester. The specific issuer may subsequently clear the
+        # parent; retain only Tempo, never its failed specific identity.
+        tempo = proposed.get('inc132_integrative')
+        if isinstance(tempo, dict) and tempo.get('fueling'):
+            detached = {'schema': INC178_CARD2_ONLY_SCHEMA,
+                'status': 'CARD2_ONLY_NOT_CLEARED',
+                'inc132_dual_schema': INC132_DUAL_SCHEMA,
+                'inc132_integrative': copy.deepcopy(tempo),
+                'inc132_recommended_priority': None,
+                'inc132_priority_reason': 'CARD3_ATTESTATION_FAILED_CARD2_INDEPENDENT',
+                'goal_key': proposed.get('goal_key'), 'dimension': proposed.get('dimension'),
+                'inc157_future_training_question': proposed.get('inc157_future_training_question'),
+                'owner_scope': proposed.get('owner_scope'),
+                'context_digest': _nova_inc091_context_digest(data),
+                'workout_id': None, 'workout': None, 'not_issued': True,
+                'not_scheduled': True, 'execution_authorized': False,
+                'adds_calendar_event': False, 'adds_ledger_row': False}
+            detached['authority_seal'] = _nova_inc051_plan_seal(detached, owner_user_id)
+            if _inc178_card2_detached_valid(data, detached, owner_user_id, producer_request=True):
+                data['future_quality_plan'] = detached
     dec = data.get('nova_decision') or {}
     road = data.get('adaptive_roadmap') or {}
     goal = str(dec.get('goal_key') or road.get('goal_key') or '').upper()
@@ -72065,7 +72501,8 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
         plan = data.get('future_quality_plan') or {}
         if (_nova_inc091_eligible(data, plan, owner_user_id)
             and (plan.get('inc140_exposure_check') or {}).get('blocks_future_card') is not True
-            and not _inc143_recent_named_completion(data, plan.get('workout_id'))):
+            and (not _inc143_recent_named_completion(data, plan.get('workout_id'))
+                 or _inc178_reiteration_matches(data,plan))):
             state, reason = 'PASS_COMPLETE_VERIFIED_FUTURE_QUALITY', None
         else:
             offer = data.get('next_quality_offer') or {}
@@ -72090,7 +72527,9 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
                 reason = (plan.get('inc146_coverage') or {}).get('reason') or 'NO_ATTESTED_COMPLETE_DOSE'
     data['inc146_quality_coverage_audit'] = {
         'schema': INC146_SCHEMA, 'state': state, 'reason': reason,
-        'goal_key': goal, 'allows_production_go': state.startswith('PASS_'),
+        'goal_key': goal, 'allows_production_go': (state.startswith('PASS_')
+            and not ((data.get('future_quality_plan') or {}).get('dose_evidence_state')
+                == 'MEASURED_BASE_REPEATS_EXPLORATORY_RACE_CONTEXT_NOT_VERIFIED')),
         'checks_original_science': True, 'read_only': True,
         'adds_calendar_event': False, 'changes_training_decision': False}
     return result
@@ -72099,7 +72538,8 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
 APP_VERSION += ' · INC146 SCIENCE PRODUCER COVERAGE RETRY + VERIFIED POWER COPY + NO-GO AUDIT'
 APP_VERSION += ' · INC147 SINGLE CARD/TRUTH/BOOKING PROJECTION · NO TEST SNAPSHOTS'
 APP_VERSION += ' · INC149 SIGNED FUTURE QUALITY TAKES PRECEDENCE OVER CHRONOLOGICAL SLOT FAILURE'
-APP_VERSION += ' · INC150 VERIFIED AND NAMED RECENT EXPOSURE FED INTO ORIGINAL SELECTOR BEFORE FIRST RANKING' 
+APP_VERSION += ' · INC150 VERIFIED AND NAMED RECENT EXPOSURE FED INTO ORIGINAL SELECTOR BEFORE FIRST RANKING'
+APP_VERSION += ' · INC178 R2 EXPERIMENTAL NOMINAL CONTINUITY OFFLINE NO-GO' 
 
 APP_VERSION += ' · INC151 BW EXPERIMENTAL MEASURED-REPEAT SCIENTIFIC TRANSFER CANDIDATE (NO MAIN GO)'
 
@@ -72485,6 +72925,22 @@ def _inc156_workout_profile_read(data, visible, kind):
             return None
         if visible.get('first_exposure') is True and parent.get('dose_kind') != 'FIRST_TEMPO_FTP_ADVISORY':
             return None
+    if (kind == 'CARD3' and visible.get('verified_offer') is True
+            and work.get('nova_template_signature') is None):
+        owner = _nova_inc051_verified_owner_id()
+        template = _R19696_LIBRARY_INDEX.get(wid) or {}
+        goal = (data.get('nova_decision') or {}).get('goal_key')
+        audit = data.get('quality_offer_integrity') or {}
+        if (owner and template.get('goal') == goal
+                and work.get('nova_workout_library_version') == NOVA_WORKOUT_LIBRARY_VERSION
+                and work.get('nova_contract_id') == wid
+                and work.get('nova_prescription_dimension') in (template.get('dimensions') or ())
+                and _nova_inc076_seal_ok(parent, audit, owner)
+                and _nova_r196956_structural_ok(work)):
+            # Presentation-only mechanical identity from the exact signed contract.
+            # The existing renderer still checks reps, seconds, watt band and totals.
+            # Never modify or re-sign the persisted offer or an incompatible signature.
+            work = dict(work, nova_template_signature=_v109_template_signature(template))
     profile = _inc156_profile(work, color_reference=_inc156_display_reference(data))
     if profile is None:
         return None
@@ -73006,6 +73462,48 @@ def classify_training_family(activity):
     return prior
 
 
+def _inc178_card2_parent_seal_valid(data, plan, owner):
+    """Replay existing parent envelope independently of Card3 dose eligibility.
+
+    No new seal, no signature migration, no proof of Card3 or execution.
+    """
+    if not isinstance(data, dict) or not isinstance(plan, dict) or not owner:
+        return False
+    schema = plan.get('schema')
+    if schema == INC056_SCHEMA:
+        source = INC056_SOURCE
+        statuses = {'PLANNED_NOT_CLEARED', 'PLANNING_BLOCKED'}
+        digest = _nova_inc051_context_digest(data)
+    elif schema == INC091_SCHEMA:
+        source = INC091_SOURCE
+        statuses = {'COMPILED_UNSCHEDULED'}
+        digest = _nova_inc091_context_digest(data)
+    else:
+        return False
+    dec = data.get('nova_decision') or {}
+    road = data.get('adaptive_roadmap') or {}
+    if not isinstance(dec, dict) or not isinstance(road, dict):
+        return False
+    goal = str(dec.get('goal_key') or road.get('goal_key') or '').upper()
+    future_road, question = _nova_future_training_context(road, goal)
+    dimension = str((future_road.get('scientific_progression') or {}).get('dimension')
+                    or dec.get('dimension') or '').upper()
+    if (not digest or plan.get('source') != source or plan.get('status') not in statuses
+        or plan.get('contract_schema') != schema or plan.get('context_digest') != digest
+        or plan.get('producer_context_digest') != digest
+        or plan.get('goal_key') != goal or plan.get('dimension') != dimension
+        or plan.get('inc157_future_training_question') != question
+        or plan.get('owner_scope') != _nova_inc050_owner_scope(owner)
+        or data.get('future_quality_owner_scope') != plan.get('owner_scope')
+        or plan.get('execution_authorized') is not False
+        or plan.get('not_issued') is not True or plan.get('not_scheduled') is not True
+        or plan.get('adds_calendar_event') is not False or plan.get('adds_ledger_row') is not False
+        or _nova_inc079_explicit_injury_restriction(data.get('planning_context'))):
+        return False
+    seal = _nova_inc051_plan_seal(plan, owner)
+    return bool(seal and hmac.compare_digest(str(plan.get('authority_seal') or ''), seal))
+
+
 def _inc163_independent_card2(data, existing):
     """Publish a *previously built* Card2 advisory if its own proof survives.
 
@@ -73017,15 +73515,34 @@ def _inc163_independent_card2(data, existing):
     if not isinstance(data,dict) or not isinstance(existing,dict):
         return existing
     prior_dual = existing.get('inc132_dual_quality') or {}
-    if isinstance(prior_dual,dict) and (prior_dual.get('quality_integrative') or {}).get('complete'):
-        return existing  # unchanged already valid dual view
+    prior_complete = (isinstance(prior_dual, dict)
+                      and (prior_dual.get('quality_integrative') or {}).get('complete'))
+    def without_unverified_tempo():
+        if not prior_complete:
+            return existing
+        # A previously projected view is not authority. Preserve Card3 and
+        # its priority if appropriate; remove only the unverified Tempo.
+        clean = dict(prior_dual, quality_integrative=None)
+        if clean.get('recommended_priority') == 'CARD2':
+            clean.update(recommended_priority=None, reason_code='CARD2_ENVELOPE_NOT_VERIFIED')
+        return dict(existing, inc132_dual_quality=clean)
     plan = data.get('future_quality_plan') or {}
     if not isinstance(plan,dict) or plan.get('inc132_dual_schema') != INC132_DUAL_SCHEMA:
-        return existing
+        return without_unverified_tempo()
     tempo = plan.get('inc132_integrative') or {}
     if not isinstance(tempo,dict) or not isinstance(tempo.get('workout'),dict):
-        return existing
+        return without_unverified_tempo()
     owner = _nova_inc051_verified_owner_id()
+    if (plan.get('schema') == INC178_CARD2_ONLY_SCHEMA
+        or plan.get('status') == 'CARD2_ONLY_NOT_CLEARED'
+        or plan.get('inc132_priority_reason') == 'CARD3_ATTESTATION_FAILED_CARD2_INDEPENDENT'):
+        envelope_valid = _inc178_card2_detached_valid(data, plan, owner)
+    else:
+        envelope_valid = _inc178_card2_parent_seal_valid(data, plan, owner)
+    if not envelope_valid:
+        return without_unverified_tempo()
+    if prior_complete:
+        return existing  # original view, now also checked against raw envelope
     if (not owner or
         _nova_inc079_explicit_injury_restriction(data.get('planning_context')) or
         str(data.get('future_quality_owner_scope') or '') != _nova_inc050_owner_scope(owner) or
@@ -73298,10 +73815,12 @@ def _v4891_prepare_snapshot_for_ui(data):
     stored = existing.get('week_memory')
     corrected = _inc166_reconcile_week_memory(
         stored, (data or {}).get('previous_training_blocks') or [])
-    if corrected is stored:
-        return existing
-    out = dict(existing)
-    out['week_memory'] = corrected
+    out = existing if corrected is stored else dict(existing, week_memory=corrected)
+    # Recompute only the planning presentation after the final Card3 authority
+    # projection; never revive a planner explicitly withheld by an earlier gate.
+    card = out.get('nova_card3_workout_view') or {}
+    if out.get('nova_r142_plan_ui') and (card.get('verified_offer') is True or card.get('verified_future_plan') is True):
+        out = dict(out, nova_r142_plan_ui=_r142_card_copy(out))
     return out
 
 
@@ -73598,6 +74117,146 @@ APP_VERSION += ' · INC170 R2 DIAGNOSTIC CONTINUITY + BOUNDED FIT'
 APP_VERSION += ' · INC172 FITTED WORKOUT GRAPH · INC173 NUMERIC DOSE TOLERANCES · INC174 CANONICAL RACE TRANSFER PRELOAD GRAPH'
 
 APP_VERSION += ' · INC176 R2 TIME-BOUNDED MICRO EVIDENCE REACQUISITION (OFFLINE CANDIDATE)'
+APP_VERSION += ' · INC177 R2 CONTRACT PROPAGATION + PLANNED MICRO COMPARISON + ARCHIVE RETRY SAFETY (LOCAL CANDIDATE)'
+
+APP_VERSION += ' · INC178 R5 EXACT CANONICAL INTERVAL TIMING (OFFLINE NO-GO)'
+APP_VERSION += ' · INC178 R9 CONSISTENT FUTURE FTP PREFLIGHT (OFFLINE NO-GO)'
+APP_VERSION += ' · INC178 R10 COMPLETE EXPOSURE PROOF + INDEPENDENT TEMPO SURVIVAL (OFFLINE NO-GO)'
+APP_VERSION += ' · INC178 R11 OBSERVATION RECONCILIATION + TEMPO ENVELOPE REPLAY (OFFLINE NO-GO)'
+
+APP_VERSION += " · INC178 R12 RANK HISTORY ANCHOR + DEDUP (OFFLINE NO-GO)"
+
+APP_VERSION += " · INC178 R13 BOUNDED RACE TRANSFER EXPLORATION (OFFLINE NO-GO)"
+
+def _inc178_r13_verified_raw_micro_rank_event(row, evidence, day):
+    """Rank-only: use native measured micro proof, not an activity name.
+
+    Keep all original observations, require a unique matching resolved event,
+    and replay the existing micro mechanics and raw watt checks in isolation.
+    This creates no numeric prescription or proof of adaptation.
+    """
+    if not isinstance(row,dict) or row.get('micro_recovery_proof_schema')!=INC095_SCHEMA:
+        return False
+    aid=str(row.get('activity_id') or '')
+    if not aid:return False
+    events=((evidence or {}).get('repeatability') or {}).get('events') or []
+    if sum(isinstance(x,dict) and str(x.get('activity_id') or '')==aid for x in events)!=1:
+        return False
+    origins=[x for x in (evidence or {}).get('events') or [] if isinstance(x,dict)
+        and str(x.get('activity_id') or '')==aid and x.get('event_kind')=='TRAINING'
+        and x.get('activity_truth_status')=='RESOLVED'
+        and x.get('activity_truth_source')=='ICU_RAW_WATTS_30_15']
+    if len(origins)!=1 or origins[0].get('repeatability')!=row:return False
+    for tpl in _NOVA_WORKOUT_LIBRARY:
+        if tpl.get('pattern')!='MICRO_30_15' or tpl.get('reps_per_set')!=row.get('reps_per_set'):
+            continue
+        band=_inc095_micro_band(tpl,{'repeatability':{'events':[row]}},day,None)
+        if band and band.get('activity_id')==aid:return True
+    return False
+
+
+# INC178 R13 — bounded future-only alternative evaluation. All numerical
+# authority remains in the original band, replay and native compiler.
+_INC178_R13_PREFLIGHT_BEFORE = _nova_inc088_scientific_candidate
+
+def _nova_inc088_scientific_candidate(goal, dimension, evidence_ledger,
+        training_definitions, road, ftp_anchor=None, today=None):
+    if goal not in {'POWER_5','VO2MAX'} or dimension!='RACE_TRANSFER':
+        return _INC178_R13_PREFLIGHT_BEFORE(goal,dimension,evidence_ledger,
+            training_definitions,road,ftp_anchor=ftp_anchor,today=today)
+    day=(today or get_rome_now().date()).isoformat()
+    inherited=set(_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get())
+    eligible=[]; rows=[]
+    for t in _NOVA_WORKOUT_LIBRARY:
+        if t.get('goal')!=goal or dimension not in set(t.get('dimensions') or ()) or t.get('adaptive_only'):continue
+        wid=t['id']; row={'workout_id':wid,'family':t.get('pattern')}
+        if wid in inherited:
+            row['state']='EXCLUDED_BY_EXISTING_HISTORY_OR_PRODUCER';rows.append(row);continue
+        if t.get('pattern') not in (_R19693_TRANSFER_PATTERNS | {'STANDARD'}):
+            row['state']='OUTSIDE_REVIEWED_MECHANICS';rows.append(row);continue
+        band=_v1943_band(t,evidence_ledger,ftp_anchor,day,dimension)
+        proof=_nova_inc083_science_replay({'nova_workout_id':wid,
+            'nova_prescription_dimension':dimension,'power_prescription':band},
+            evidence_ledger,ftp_anchor,road,today=today)
+        # Owner binding is rechecked by producer and issuer; preflight never
+        # creates an origin receipt. Reject conflicting ledger sources here.
+        if not proof.get('accepted') or _inc178_conflicting_band_source(evidence_ledger,(),band):
+            row.update(state='SCIENCE_REJECTED',reason=proof.get('reason'));rows.append(row);continue
+        if t.get('pattern')=='STANDARD' and proof.get('inc100_numeric_repeat_dose')!='VERIFIED_BASE_REPEATS_NEW_PRELOAD_EXPLORATORY':
+            row['state']='NO_EXACT_BASE_REPEAT_PROOF';rows.append(row);continue
+        work=_nova_inc091_compile_native(t,{'workout_id':wid,'goal_key':goal,'dimension':dimension},
+            evidence_ledger,ftp_anchor,road)
+        if not work:
+            row['state']='NATIVE_COMPILER_REJECTED';rows.append(row);continue
+        row.update(state='COMPILED_OFFLINE_CANDIDATE',duration_seconds=work['session_composition']['total_seconds'],
+            exploratory=band.get('exploratory') is True)
+        rows.append(row);eligible.append(wid)
+    receipt={'schema':'INC178-R13-ADAPTIVE-STIMULUS-CANDIDATE-1','candidates':rows,
+        'compiled_candidate_count':len(eligible),'scientifically_ratified':False,
+        'execution_clearance':False}
+    if any(_R19696_LIBRARY_INDEX[w]['pattern']=='STANDARD' for w in eligible):
+        # Use the existing native goal/facet/novelty ranker over all proven
+        # alternatives; no new score weights, no random selection.
+        all_ids={r['workout_id'] for r in rows}
+        token=_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(inherited | (all_ids-set(eligible))))
+        try:
+            selected,audit=_v111_select_workout_template(goal,dimension,
+                evidence_ledger=evidence_ledger,training_definitions=training_definitions,slot={'date':day})
+        finally:_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+        if isinstance(selected,dict) and selected.get('id') in eligible:
+            receipt['rank']=audit;receipt['selected_workout_id']=selected['id']
+            return _R19696_LIBRARY_INDEX[selected['id']],{'schema':INC088_SCHEMA,
+                'state':'COMPATIBLE_OFFLINE_ONLY','reason':'R13_NATIVE_COMPILED_ALTERNATIVE_COMPARISON',
+                'selected_workout_id':selected['id'],'raw_provenance_authenticated':False,
+                'source_origin_verified_for_production':False,'workout_compiled':False,'issued':False,
+                'inc178_adaptive_stimulus':receipt}
+    selected,audit=_INC178_R13_PREFLIGHT_BEFORE(goal,dimension,evidence_ledger,
+        training_definitions,road,ftp_anchor=ftp_anchor,today=today)
+    return selected,dict(audit,inc178_adaptive_stimulus=receipt)
+
+
+# INC178 R14 — bind the authenticated saved INC091 Card3 dose, not a
+# caller-supplied projection. Tempo, legacy and active-offer paths unchanged.
+_INC178_R14_BIND_BEFORE = _r142_report_binding
+
+def _r142_report_binding(report, owner_id, target=None, prepared=None):
+    raw = (report or {}).get('data') if isinstance(report,dict) else None
+    plan = (raw or {}).get('future_quality_plan') if isinstance(raw,dict) else None
+    if (target == 'TEMPO' or not isinstance(plan,dict)
+            or plan.get('schema') != INC091_SCHEMA or raw.get('next_quality_offer')):
+        return _INC178_R14_BIND_BEFORE(report, owner_id, target, prepared=prepared)
+    # A prepared projection is a display convenience, never POST authority.
+    view = _v4891_prepare_snapshot_for_ui(raw)
+    wid, card = _r142_quality_identity(view)
+    if not wid:
+        return None
+    if card != 3:
+        return _INC178_R14_BIND_BEFORE(report, owner_id, target, prepared=view)
+    actor = _nova_inc051_verified_owner_id()
+    visible = view.get('nova_card3_workout_view') or {}
+    if (not actor or str(actor) != str(owner_id)
+            or visible.get('workout_id') != wid
+            or visible.get('verified_future_plan') is not True
+            or plan.get('workout_id') != wid
+            or not _nova_inc091_eligible(raw, plan, owner_id)):
+        return None
+    binding = _INC178_R14_BIND_BEFORE(report, owner_id, target, prepared=view)
+    archive = _inc137_workout_copy(plan)
+    if (not isinstance(binding,dict) or binding.get('card') != 3
+            or binding.get('workout_id') != wid
+            or not archive or binding.get('archived_workout') != archive):
+        return None
+    # Include the immutable archive (dose and timing) in the form token.
+    # Existing INC091 Card3 forms from a prior build require a reload.
+    payload = _nova_inc051_canonical_json({'binding': binding['token'],
+        'archive': archive, 'seal': plan.get('authority_seal'),
+        'schema': 'INC178-R14-CARD3-BINDING-1'})
+    return dict(binding, token=hmac.new(str(SECRET_KEY).encode('utf-8'),
+        payload.encode('utf-8'), hashlib.sha256).hexdigest())
+
+APP_VERSION += ' · INC178 R14 CARD3 SAVED DOSE BINDING (OFFLINE NO-GO)'
+APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT (OFFLINE CANDIDATE)'
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
