@@ -73277,6 +73277,44 @@ def _inc156_install_workout_ui(page):
     page = replace_once(page, before_chrono, '{% else %}\n{% if loop.index == 1 and nova_inc159_card1_checkpoint(data, s) %}<div class="v4-session-slot"><span class="v1962-quality-eyebrow" style="color:#f5a0a0">PERFORMANCE CHECKPOINT</span></div>{% endif %}\n<div class="v4-session-slot">{% if is_quality_slot %}<span class="v1962-quality-eyebrow">', 'INC159_CHECKPOINT')
     page = replace_once(page, '{% set athlete_view = nova_athlete_view(s) %}',
         '{% set inc159_current = loop.index == 1 and inc159_route.mode == "CURRENT" %}\n{% if loop.index == 1 and inc159_route.card in (2,3) %}<p class="inc159-direction"><a href="#nova-workout-card-{{ inc159_route.card }}">{{ "Workout details" if inc159_current else "Next quality (not cleared for today)" }} · Card {{ inc159_route.card }} ↗</a></p>{% endif %}\n{% set athlete_view = nova_athlete_view(s) %}', 'INC159_CHRONO_LINK')
+    # UI only: read the persisted canonical R27 occurrence and its ACTIVE ledger row.
+    # No new plan, clearance, form, persistence or scientific authority.
+    page = replace_once(page, '{% set athlete_view = nova_athlete_view(s) %}',
+        r'''{% if loop.index == 1 and not is_quality_slot and not is_preview and not download_mode and not qa_mode %}
+{% set checkpoint_review = data.evidence_cycle_review or {} %}
+{% set checkpoint_prescription = data.nova_prescription or {} %}
+{% set checkpoint_rows = data.next_sessions or [] %}
+{% set checkpoint_clock = data.coach_clock or {} %}
+{% set checkpoint_history = (data.microcycle_ledger or {}).get('prescription_history') or [] %}
+{% set checkpoint_index = checkpoint_review.get('selected_slot_index') %}
+{% if checkpoint_review.get('state') == 'R27_CANONICAL_TEST_ISSUED' and checkpoint_review.get('issued') is sameas true and checkpoint_review.get('persisted') is sameas true and checkpoint_review.get('mode') == 'MAXIMAL' and checkpoint_prescription.get('status') == 'PRESCRIBED' and checkpoint_prescription.get('workout_id') == 'VALIDATION_CONTRACT_V1' and checkpoint_review.get('canonical_plan_id') and checkpoint_review.get('canonical_plan_id') == checkpoint_prescription.get('canonical_plan_id') and checkpoint_review.get('prescription_fingerprint') and checkpoint_review.get('prescription_fingerprint') == checkpoint_review.get('ledger_fingerprint') and checkpoint_index is integer and checkpoint_index > 0 and checkpoint_index < checkpoint_rows|length %}
+{% set checkpoint_row = checkpoint_rows[checkpoint_index] %}
+{% set checkpoint_date = checkpoint_review.get('planned_date') %}
+{% if checkpoint_row is mapping and checkpoint_date is string and checkpoint_date|length == 10 and checkpoint_date >= (checkpoint_clock.get('iso') or '')[:10] and checkpoint_row.get('date') == checkpoint_date and checkpoint_row.get('nova_workout_id') == 'VALIDATION_CONTRACT_V1' and checkpoint_row.get('nova_canonical_plan_id') == checkpoint_review.get('canonical_plan_id') and checkpoint_row.get('nova_prescription_authority') is sameas true and checkpoint_row.get('hard_spacing_relevant') is sameas true and checkpoint_row.get('title') and not checkpoint_row.get('hidden') and checkpoint_row.get('visible') is not sameas false and not checkpoint_row.get('executed_activity_id') and not checkpoint_row.get('fulfilled_at_local') %}
+{% set checkpoint_view = namespace(active=0, matched=0, deferred=false) %}
+{% for checkpoint_entry in checkpoint_history if checkpoint_entry is mapping %}
+{% if checkpoint_entry.get('prescription_fingerprint') == checkpoint_review.get('ledger_fingerprint') %}
+{% set checkpoint_view.matched = checkpoint_view.matched + 1 %}
+{% if checkpoint_entry.get('prescription_status') == 'ACTIVE' and checkpoint_entry.get('nova_workout_id') == 'VALIDATION_CONTRACT_V1' and checkpoint_entry.get('nova_canonical_plan_id') == checkpoint_review.get('canonical_plan_id') and checkpoint_entry.get('date') == checkpoint_date and not checkpoint_entry.get('executed_activity_id') and not checkpoint_entry.get('fulfilled_at_local') %}{% set checkpoint_view.active = checkpoint_view.active + 1 %}{% endif %}
+{% endif %}
+{% endfor %}
+{% if checkpoint_view.active == 1 and checkpoint_view.matched == 1 %}
+{% for checkpoint_move in (checkpoint_clock.get('postponed_workouts') or []) if checkpoint_move is mapping %}
+{% set checkpoint_key = checkpoint_move.get('r27_checkpoint') or {} %}
+{% if checkpoint_move.get('commitment_status') == 'DEFERRED_BY_ATHLETE' and checkpoint_move.get('workout_id') == 'VALIDATION_CONTRACT_V1' and checkpoint_move.get('target_date') == checkpoint_date and checkpoint_key.get('goal_key') == checkpoint_review.get('goal_key') and checkpoint_key.get('mode') == checkpoint_review.get('mode') and checkpoint_key.get('seconds') == checkpoint_review.get('seconds') %}{% set checkpoint_view.deferred = true %}{% endif %}
+{% endfor %}
+<section id="nova-upcoming-checkpoint" class="r148-quality-note" role="note" aria-label="Upcoming performance checkpoint" style="border-left:3px solid #d5ab61;padding:10px 12px;margin:12px 0">
+  <div class="v1962-quality-eyebrow" style="color:#e5bd70">UPCOMING PERFORMANCE CHECKPOINT</div>
+  <div style="font-weight:700;margin:5px 0">{{ checkpoint_row.get('title')|e }}</div>
+  <div><time datetime="{{ checkpoint_date|e }}">{{ checkpoint_date[8:10] }}/{{ checkpoint_date[5:7] }}/{{ checkpoint_date[:4] }}</time>{% if checkpoint_row.get('duration') %} · {{ checkpoint_row.get('duration')|e }}{% endif %}</div>
+  {% if checkpoint_view.deferred %}<div class="v23-fuel-copy">Postponed at your request.</div>{% endif %}
+  <div class="v23-fuel-copy">Future checkpoint · reassess recovery before execution.</div>
+</section>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endif %}
+{% set athlete_view = nova_athlete_view(s) %}''', 'UPCOMING_CHECKPOINT_VISIBILITY')
     page = replace_once(page, '{% if inc156_chrono %}{{ inc156_profile_view(inc156_chrono) }}<details class="inc156-source-copy">',
         '{% if loop.index == 1 and not inc159_current and not s.provisional_quality %}{% set inc156_chrono = nova_inc159_card1_profile(data, s) %}{% endif %}{% if inc159_current %}<details class="inc156-source-copy"><summary>ⓘ Session instructions</summary>{% elif inc156_chrono %}{{ inc156_profile_view(inc156_chrono) }}<details class="inc156-source-copy">', 'INC159_GRAPH')
     page = replace_once(page, '{% if inc156_chrono %}</details>{% endif %}\n{% if s.provisional_quality and is_quality_slot %}',
