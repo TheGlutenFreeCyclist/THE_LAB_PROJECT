@@ -72549,10 +72549,35 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
     result = _INC146_PRIOR_ATTEST(data, owner_user_id)
     if not isinstance(data, dict) or not owner_user_id:
         return result
+    dec = data.get('nova_decision') or {}
+    road = data.get('adaptive_roadmap') or {}
+    goal = str(dec.get('goal_key') or road.get('goal_key') or '').upper()
+    if not goal:
+        return result
+    restriction = _nova_inc079_explicit_injury_restriction(data.get('planning_context'))
+    offer = data.get('next_quality_offer') or {}
+    audit = data.get('quality_offer_integrity') or {}
+    offer_work = offer.get('workout') or {}
+    offer_id = str(offer.get('workout_id') or '')
+    issued_card = {'workout_id': offer_id, 'goal_key': goal, 'verified_offer': True}
+    issued_fuel = (_nova_inc051_fuel_for_canonical_card3(data, issued_card)
+                   if offer_id else None)
+    active_offer_valid = bool(not restriction
+        and _nova_inc076_seal_ok(offer, audit, owner_user_id)
+        and isinstance(offer_work, dict)
+        and _nova_r196956_structural_ok(offer_work)
+        and _nova_inc075_valid_compiled_duration(offer_work)
+        and _nova_r1969102_verified_personal_watts(offer_work, offer_id)
+        and isinstance(issued_fuel, dict)
+        and issued_fuel.get('workout_id') == offer_id
+        and issued_fuel.get('display'))
     if can_detach and data.get('future_quality_plan') is None:
-        # INC132 has already validated and fueled its own branch in the
-        # original attester. The specific issuer may subsequently clear the
-        # parent; retain only Tempo, never its failed specific identity.
+        # The existing Card3 offer can deliberately supersede future planning.
+        # Retain independent Tempo; distinguish precedence from a failed issuer.
+        active_precedence = (active_offer_valid
+            and proposed.get('schema') == INC056_SCHEMA
+            and proposed.get('status') == 'PLANNING_BLOCKED'
+            and proposed.get('reason_codes') == ['CURRENT_CANONICAL_OFFER_TAKES_PRIORITY'])
         tempo = proposed.get('inc132_integrative')
         if isinstance(tempo, dict) and tempo.get('fueling'):
             detached = {'schema': INC178_CARD2_ONLY_SCHEMA,
@@ -72560,7 +72585,8 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
                 'inc132_dual_schema': INC132_DUAL_SCHEMA,
                 'inc132_integrative': copy.deepcopy(tempo),
                 'inc132_recommended_priority': None,
-                'inc132_priority_reason': 'CARD3_ATTESTATION_FAILED_CARD2_INDEPENDENT',
+                'inc132_priority_reason': ('CURRENT_CANONICAL_OFFER_TAKES_PRIORITY'
+                    if active_precedence else 'CARD3_ATTESTATION_FAILED_CARD2_INDEPENDENT'),
                 'goal_key': proposed.get('goal_key'), 'dimension': proposed.get('dimension'),
                 'inc157_future_training_question': proposed.get('inc157_future_training_question'),
                 'owner_scope': proposed.get('owner_scope'),
@@ -72571,12 +72597,6 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
             detached['authority_seal'] = _nova_inc051_plan_seal(detached, owner_user_id)
             if _inc178_card2_detached_valid(data, detached, owner_user_id, producer_request=True):
                 data['future_quality_plan'] = detached
-    dec = data.get('nova_decision') or {}
-    road = data.get('adaptive_roadmap') or {}
-    goal = str(dec.get('goal_key') or road.get('goal_key') or '').upper()
-    if not goal:
-        return result
-    restriction = _nova_inc079_explicit_injury_restriction(data.get('planning_context'))
     if restriction:
         state, reason = 'EXEMPT_EXPLICIT_ATHLETE_INJURY', restriction
     else:
@@ -72586,27 +72606,11 @@ def _nova_inc051_attest_future_snapshot(data, owner_user_id):
             and (not _inc143_recent_named_completion(data, plan.get('workout_id'))
                  or _inc178_reiteration_matches(data,plan))):
             state, reason = 'PASS_COMPLETE_VERIFIED_FUTURE_QUALITY', None
+        elif active_offer_valid:
+            state, reason = 'PASS_VALID_COMPLETE_ACTIVE_OFFER', None
         else:
-            offer = data.get('next_quality_offer') or {}
-            audit = data.get('quality_offer_integrity') or {}
-            offer_work = offer.get('workout') or {}
-            offer_id = str(offer.get('workout_id') or '')
-            issued_card = {'workout_id': offer_id, 'goal_key': goal,
-                           'verified_offer': True}
-            issued_fuel = (_nova_inc051_fuel_for_canonical_card3(data, issued_card)
-                           if offer_id else None)
-            if (_nova_inc076_seal_ok(offer, audit, owner_user_id)
-                and isinstance(offer_work, dict)
-                and _nova_r196956_structural_ok(offer_work)
-                and _nova_inc075_valid_compiled_duration(offer_work)
-                and _nova_r1969102_verified_personal_watts(offer_work, offer_id)
-                and isinstance(issued_fuel, dict)
-                and issued_fuel.get('workout_id') == offer_id
-                and issued_fuel.get('display')):
-                state, reason = 'PASS_VALID_COMPLETE_ACTIVE_OFFER', None
-            else:
-                state = 'FAIL_NO_COMPLETE_SCIENTIFIC_QUALITY_NO_GO'
-                reason = (plan.get('inc146_coverage') or {}).get('reason') or 'NO_ATTESTED_COMPLETE_DOSE'
+            state = 'FAIL_NO_COMPLETE_SCIENTIFIC_QUALITY_NO_GO'
+            reason = (plan.get('inc146_coverage') or {}).get('reason') or 'NO_ATTESTED_COMPLETE_DOSE'
     data['inc146_quality_coverage_audit'] = {
         'schema': INC146_SCHEMA, 'state': state, 'reason': reason,
         'goal_key': goal, 'allows_production_go': (state.startswith('PASS_')
@@ -73717,7 +73721,9 @@ def _inc163_independent_card2(data, existing):
         quality_specific=specific,quality_integrative=opt,
         recommended_priority=priority,
         reason_code=(plan.get('inc132_priority_reason') if priority else
-            'CARD3_UNAVAILABLE_CARD2_OWN_EVIDENCE_VALID'),
+            'CURRENT_CANONICAL_OFFER_TAKES_PRIORITY' if card3.get('verified_offer') is True
+            else 'CARD3_AVAILABLE_CARD2_OWN_EVIDENCE_VALID' if signed_card3
+            else 'CARD3_UNAVAILABLE_CARD2_OWN_EVIDENCE_VALID'),
         execution_clearance='RECHECK_DAY_OF_EXECUTION',calendar_commitment=False)
     out['inc132_dual_quality'] = dual
     out['inc163_independent_tempo'] = {
