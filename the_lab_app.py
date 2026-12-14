@@ -16300,7 +16300,9 @@ def classify_fitness_trend(wellness):
     if change <= -2:
         return "red"
     return "grey"
-def bucket_zone_seconds(zone_seconds):
+def bucket_zone_seconds(zone_seconds, *, power_zones=False):
+    if power_zones and len(zone_seconds) == 8:  # ICU Z1–Z7 + overlapping Sweet Spot
+        zone_seconds = zone_seconds[:7]
     n = len(zone_seconds)
     if n == 0:
         return 0, 0, 0
@@ -16744,7 +16746,7 @@ def compute_season_stats(season_activities):
         zt = a.get("icu_zone_times")
         if zt:
             secs_list = [z.get("secs", 0) for z in zt]
-            low, mod, high = bucket_zone_seconds(secs_list)
+            low, mod, high = bucket_zone_seconds(secs_list, power_zones=True)
             low_secs += low
             mod_secs += mod
             high_secs += high
@@ -17833,7 +17835,7 @@ def _td_distribution_stats(activities):
         if zt:
             try:
                 secs = [float(z.get("secs") or 0) for z in zt]
-                low, mod, high = bucket_zone_seconds(secs)
+                low, mod, high = bucket_zone_seconds(secs, power_zones=True)
                 if (low + mod + high) > 0:
                     low_secs += low; mod_secs += mod; high_secs += high
                     zone_sessions += 1
@@ -20594,7 +20596,7 @@ def classify_training_family(activity):
     if zone_times:
         try:
             secs = [float(z.get("secs") or 0) for z in zone_times]
-            low, mod, high = bucket_zone_seconds(secs)
+            low, mod, high = bucket_zone_seconds(secs, power_zones=True)
             total = low + mod + high
             if total > 0:
                 high_pct = 100 * high / total
@@ -20602,7 +20604,7 @@ def classify_training_family(activity):
                 if high_pct >= 15:
                     return "High Intensity / Mixed"
                 if mod_pct >= 30:
-                    return "Tempo / Threshold Mixed"
+                    return "Tempo" if _v4900_mixed_family_aerobic_contradiction(activity, "Tempo / Threshold Mixed", require_native=True) else "Tempo / Threshold Mixed"
                 if low / total >= 0.75:
                     return "Endurance / Z2"
         except (TypeError, ValueError):
@@ -20637,26 +20639,37 @@ def _v4900_zone_low_share(activity, key):
         secs = _zone_secs((activity or {}).get(key))
         if not secs:
             return None
-        low, mod, high = bucket_zone_seconds(secs)
+        low, mod, high = bucket_zone_seconds(secs, power_zones=(key == "icu_zone_times"))
         total = low + mod + high
         return (low / total) if total > 0 else None
     except Exception:
         return None
-def _v4900_power_high_share(activity):
+def _v4900_power_high_share(activity, *, complete_native=False):
     try:
-        secs = _zone_secs((activity or {}).get("icu_zone_times"))
+        a = activity or {}
+        raw = a.get("icu_zone_times") or []
+        secs = _zone_secs(raw)
         if not secs:
             return None
-        low, mod, high = bucket_zone_seconds(secs)
+        if complete_native:
+            moving = _num(a.get("moving_time") or a.get("elapsed_time"))
+            native = [_num(z.get("secs") if isinstance(z, dict) else z) for z in raw[:7]]
+            if (len(raw) not in (7, 8) or moving is None or not math.isfinite(moving) or moving <= 0
+                    or any(v is None or not math.isfinite(v) or v < 0 for v in native)
+                    or not 0.80 <= sum(native) / moving <= 1.10):
+                return None
+        low, mod, high = bucket_zone_seconds(secs, power_zones=True)
         total = low + mod + high
         return (high / total) if total > 0 else None
     except Exception:
         return None
-def _v4900_mixed_family_aerobic_contradiction(activity, family):
+def _v4900_mixed_family_aerobic_contradiction(activity, family, *, require_native=False):
     """Strong evidence that a zone-mixed ride was physiologically aerobic, not a hard anchor."""
     if str(family or "") != "Tempo / Threshold Mixed":
         return False
     a = activity or {}
+    if _v1954_confirmed_competition(a):
+        return False
     blob = " ".join(str(a.get(k) or "") for k in ("name", "type", "sub_type")).lower()
     if re.search(r"\b(?:race|granfondo|gran fondo|criterium|time trial|threshold|sweet spot|over[- ]?under|tte|vo2|sprint|test|checkpoint)\b", blob, re.I):
         return False
@@ -20677,11 +20690,14 @@ def _v4900_mixed_family_aerobic_contradiction(activity, family):
     hr_low = _v4900_zone_low_share(a, "icu_hr_zone_times")
     high_share = _v4900_power_high_share(a)
     dec = _num(a.get("decoupling"))
+    native_aerobic = (hr_low is not None and _v4900_power_high_share(a, complete_native=True) is not None
+                      and sum(_zone_secs(a.get("icu_zone_times"))[3:7]) < 60
+                      and 0.80 <= sum(_zone_secs(a.get("icu_hr_zone_times"))) / _num(a.get("moving_time") or a.get("elapsed_time")) <= 1.10)
     return bool(
         avg_ratio is not None and avg_ratio <= 0.78
         and hr_low is not None and hr_low >= 0.85
         and (high_share is None or high_share < 0.15)
-        and (dec is None or abs(dec) <= 5.0)
+        and (native_aerobic or (not require_native and (dec is None or abs(dec) <= 5.0)))
     )
 def _v4895_activity_quality_truth(activity=None, family=None):
     a = activity or {}
@@ -20709,6 +20725,9 @@ def _v4895_activity_quality_truth(activity=None, family=None):
     intensity_factor = _v40_normalized_intensity_factor(a)
     if intensity_factor is not None and intensity_factor >= 0.90:
         return {"quality_relevant": True, "basis": "INTENSITY_FACTOR"}
+    high_share = _v4900_power_high_share(a, complete_native=True)
+    if high_share is not None and high_share >= 0.15:
+        return {"quality_relevant": True, "basis": "MEASURED_HIGH_ZONE_EXPOSURE"}
     # R196.9.45: a 30-min aerobic preload can make whole-ride IF look EASY
     # even when the rider completed two actual 7-min quality repetitions.
     # Use device WORK intervals and observed watts relative to the athlete's
@@ -21300,16 +21319,17 @@ def _interval_line(interval):
     if zone is not None:
         bits.append(f"Z{zone}")
     return " · ".join(bits)
-def _zone_summary(zone_secs):
+def _zone_summary(zone_secs, *, power_zones=False):
     parts = []
     for idx, secs in enumerate(zone_secs or [], start=1):
         secs = int(secs or 0)
         if secs <= 0:
             continue
+        label = "SS" if power_zones and len(zone_secs) == 8 and idx == 8 else f"Z{idx}"
         if secs >= 60:
-            parts.append(f"Z{idx} {round(secs / 60)}m")
+            parts.append(f"{label} {round(secs / 60)}m")
         else:
-            parts.append(f"Z{idx} {secs}s")
+            parts.append(f"{label} {secs}s")
     return " · ".join(parts[:7])
 def _is_heat_name(name):
     return bool(re.search(r"\bHEAT\b", str(name or ""), flags=re.IGNORECASE))
@@ -22878,19 +22898,29 @@ def _v4894_session_metabolic_profile(activity, native_wbal=None):
         return {"available": False, "reason": "DURATION_UNAVAILABLE"}
     duration_min = float(secs) / 60.0
     family = classify_training_family(activity)
+    quality = _v4895_activity_quality_truth(activity, family).get("quality_relevant")
+    ifv = _v40_normalized_intensity_factor(activity)
+    wbal = native_wbal if isinstance(native_wbal, dict) else {}
+    depletion = _num(wbal.get("max_depletion_pct")) if wbal.get("available") else None
     zones = _zone_secs(activity.get("icu_zone_times"))
     zone_total = float(sum(zones))
     low_s = mod_s = high_s = 0.0
     source = "ZONE_DISTRIBUTION"
     if zone_total > 0:
-        low_s, mod_s, high_s = [float(x) for x in bucket_zone_seconds(zones)]
+        low_s, mod_s, high_s = [float(x) for x in bucket_zone_seconds(zones, power_zones=True)]
         covered = max(1.0, low_s + mod_s + high_s)
         low_f, mod_f, high_f = low_s / covered, mod_s / covered, high_s / covered
         density = low_f * 1.0 + mod_f * 1.7 + high_f * 3.0
+        # Reuse the native IF model as a conservative bound on aerobic demand;
+        # a Z2/Z3 boundary crossing is not an abrupt jump in whole-ride cost.
+        if (not quality and ifv is not None and 0 < ifv < 0.85
+                and (depletion is None or depletion < 35)
+                and _v4900_mixed_family_aerobic_contradiction(activity, "Tempo / Threshold Mixed", require_native=True)):
+            density = min(density, max(1.0, (ifv / 0.70) ** 2) + 2.0 * high_f)
+            source = "ZONE_DISTRIBUTION_IF_AEROBIC_BOUND"
         high_min = high_s / 60.0
         mod_min = mod_s / 60.0
     else:
-        ifv = _v40_normalized_intensity_factor(activity)
         if ifv is not None:
             density = max(0.75, min(3.0, (ifv / 0.70) ** 2))
             source = "INTENSITY_FACTOR_FALLBACK"
@@ -22914,8 +22944,6 @@ def _v4894_session_metabolic_profile(activity, native_wbal=None):
     demand_units = duration_min / 60.0 * density
     glycogen_density = low_f * 0.80 + mod_f * 1.55 + high_f * 2.70
     glycogen_units = duration_min / 60.0 * glycogen_density
-    wbal = native_wbal if isinstance(native_wbal, dict) else {}
-    depletion = _num(wbal.get("max_depletion_pct")) if wbal.get("available") else None
     recovery_score = demand_units
     if depletion is not None:
         recovery_score += min(0.30, max(0.0, depletion) / 100.0 * 0.45)
@@ -22930,7 +22958,7 @@ def _v4894_session_metabolic_profile(activity, native_wbal=None):
         return str(label or "MODERATE").lower().replace(" ", "-")
     if (depletion is not None and depletion >= 60) or high_min >= 30:
         hi_label = "VERY HIGH"
-    elif (depletion is not None and depletion >= 35) or high_min >= 12 or is_hard_training_family(family):
+    elif (depletion is not None and depletion >= 35) or high_min >= 12 or quality:
         hi_label = "HIGH"
     elif high_min >= 4 or mod_min >= 20:
         hi_label = "MODERATE"
@@ -22954,7 +22982,7 @@ def _v4894_session_metabolic_profile(activity, native_wbal=None):
         "recovery_label": rlab, "recovery_class": css(rlab),
         "native_wbal_depletion_pct": round(depletion, 1) if depletion is not None else None,
         "source": source,
-        "method_note": "Relative cycling demand model from duration + power-zone distribution; IF/family only when zones are missing. Mechanical work stays separate. Native W\u2032bal refines high-intensity/recovery context only. Not calorimetry and not a glycogen-gram estimate.",
+        "method_note": "Relative cycling demand model from duration + native power zones; existing IF model bounds demand only for corroborated aerobic rides, or substitutes when zones are missing. Mechanical work stays separate. Native W\u2032bal refines high-intensity/recovery context only. Not calorimetry and not a glycogen-gram estimate.",
     }
 def _v4894_pct_delta(current, baseline):
     if current is None or baseline is None or baseline <= 0:
@@ -23116,10 +23144,10 @@ def build_previous_training_blocks(recent_activities, limit=3, activity_details=
         dec = _num(detail.get("decoupling") if detail.get("decoupling") is not None else summary.get("decoupling"))
         family = classify_training_family(analysis_detail)
         quality_truth = _v4895_activity_quality_truth(analysis_detail, family)
-        avg_w = _num(detail.get("average_watts") or summary.get("average_watts"))
+        avg_w = _num(detail.get("icu_average_watts") or detail.get("average_watts") or summary.get("icu_average_watts") or summary.get("average_watts"))
         avg_hr = _num(detail.get("average_heartrate") or summary.get("average_heartrate"))
         ftp = detail.get("icu_ftp") or summary.get("icu_ftp")
-        pz_text = _zone_summary(pz)
+        pz_text = _zone_summary(pz, power_zones=True)
         hz_text = _zone_summary(hz)
         if is_heat:
             if dec is not None and dec >= 5:
@@ -23150,7 +23178,7 @@ def build_previous_training_blocks(recent_activities, limit=3, activity_details=
             "repeatability": repeatability, "interval_structure_source": interval_truth.get("source") or "UNRESOLVED",
             "partial_work_evidence": _v125_partial_work_evidence(interval_truth,ftp),
             "activity_truth": _v79_activity_truth_summary(interval_truth),
-            "wbal": native_wbal, "metabolic_profile": _v4894_session_metabolic_profile(detail, native_wbal), "consideration": consideration,
+            "wbal": native_wbal, "metabolic_profile": _v4894_session_metabolic_profile(analysis_detail, native_wbal), "consideration": consideration,
         })
     return blocks
 def _v4884_execution_label(value, kind):
@@ -23758,7 +23786,7 @@ def build_aerobic_efficiency(season_activities, now=None):
         low_share = None
         if zone_secs:
             try:
-                low, mod, high = bucket_zone_seconds(zone_secs)
+                low, mod, high = bucket_zone_seconds(zone_secs, power_zones=True)
                 zone_total = low + mod + high
                 if zone_total > 0:
                     low_share = low / zone_total
@@ -46587,7 +46615,7 @@ def _v503_scientific_progression(goal_key, roadmap=None, ledger=None, session_pr
                 continue
             try:days=(next_day-date.fromisoformat(str(completed.get('actual_date') or '')[:10])).days
             except (ValueError,TypeError):continue
-            if not 0<days<=4:continue
+            if not 0<days<=R196968_RECENT_DAYS:continue
             performed=float(_v109_template_total_quality_min(tpl) or 0)
             lateral=any(other.get('id')!=workout_id and other.get('goal')==str(goal_key or '').upper()
                 and 'RACE_TRANSFER' in set(other.get('dimensions') or ())
@@ -48849,6 +48877,10 @@ def _v19693_race_purpose_candidates(goal, dimension, slot, evidence_ledger):
             latest_day = max(latest_day, d) if latest_day else d
         except (ValueError, TypeError):
             pass
+    try:
+        latest_day = date.fromisoformat(str((slot or {}).get("date") or "")[:10])
+    except (TypeError, ValueError):
+        pass
     ranked = []
     for template in _NOVA_WORKOUT_LIBRARY:
         if (str(template.get("goal") or "").upper() != goal
@@ -48870,7 +48902,7 @@ def _v19693_race_purpose_candidates(goal, dimension, slot, evidence_ledger):
                 age = (latest_day - date.fromisoformat(str(evt.get("date") or "")[:10])).days
             except (ValueError, TypeError, AttributeError):
                 continue
-            if 0 <= age <= 14:
+            if 0 <= age <= R196968_RECENT_DAYS:
                 duplicate = True
                 break
         if duplicate:
@@ -48983,6 +49015,46 @@ def _v109_select_workout_template(goal, dimension, evidence_ledger=None, trainin
                         "previous_candidate": (t or {}).get("id") if isinstance(t, dict) else None,
                         "rule": "Changing recovery/power context only in wording cannot create transfer evidence."}})
         return dict(selected), base
+    # The existing INC100 witness separates verified base repeats from a
+    # novel preloaded race context. Apply that same bounded proof here too,
+    # only after the variable-mechanics catalogue has been exhausted.
+    scope = _r1962_power_scope.get() or {}
+    day = str((slot or {}).get('date') or scope.get('as_of') or '')[:10]
+    try:
+        candidate_day = date.fromisoformat(day)
+    except (TypeError, ValueError):
+        candidate_day = None
+    if goal in {'POWER_5', 'VO2MAX'} and scope and candidate_day is not None:
+        inherited = set(_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get())
+        eligible = set()
+        for candidate in _NOVA_WORKOUT_LIBRARY:
+            if (candidate.get('goal') != goal or candidate.get('pattern') != 'STANDARD'
+                    or dim not in set(candidate.get('dimensions') or ())
+                    or candidate.get('adaptive_only') or candidate['id'] in inherited):
+                continue
+            band = _v1943_band(candidate, evidence_ledger, scope.get('ftp_anchor'), day, dim)
+            proof = _nova_inc083_science_replay({'nova_workout_id':candidate['id'],
+                'nova_prescription_dimension':dim, 'power_prescription':band},
+                evidence_ledger, scope.get('ftp_anchor'), scope.get('roadmap'),
+                today=candidate_day)
+            if (proof.get('accepted') is True and proof.get('inc100_numeric_repeat_dose')
+                    == 'VERIFIED_BASE_REPEATS_NEW_PRELOAD_EXPLORATORY'
+                    and not _inc178_conflicting_band_source(evidence_ledger, (), band)):
+                eligible.add(candidate['id'])
+        if eligible:
+            token = _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(inherited | {
+                x['id'] for x in _NOVA_WORKOUT_LIBRARY if x['id'] not in eligible}))
+            try:
+                candidate, meta = _r19693_library_before(goal, dim,
+                    evidence_ledger=evidence_ledger, training_definitions=training_definitions, slot=slot)
+            finally:
+                _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+            if isinstance(candidate, dict) and candidate.get('id') in eligible:
+                base = dict(meta or {}, purpose_consistency={
+                    'schema':R19693_SCHEMA, 'result':'VERIFIED_BASE_REPEATS_NEW_PRELOAD_EXPLORATORY',
+                    'dimension':dim, 'pattern':candidate['pattern'], 'selected_id':candidate['id'],
+                    'prior_transfer_evidence_established':transfer_established})
+                return candidate, base
     base["reason"] = "R19693_NO_STRUCTURAL_TRANSFER_CANDIDATE"
     base["purpose_consistency"] = {"schema": R19693_SCHEMA, "result": "NO_SUPPORTED_STRUCTURE",
         "dimension": dim, "previous_candidate": (t or {}).get("id") if isinstance(t, dict) else None,
@@ -58625,7 +58697,7 @@ def _nova_r196959_recent_same_structure(dose, evidence_ledger, target_day):
         try:
             day = date.fromisoformat(str(event['date'])[:10])
             days = (when - day).days
-            if not 0 <= days <= 4:
+            if not 0 <= days <= R196968_RECENT_DAYS:
                 continue
             if (int(event['reps']) != nr or
                 abs(float(event['interval_secs']) - nw) > 2 or
@@ -59926,6 +59998,7 @@ def _nova_r196956_build_offer(*args, **kwargs):
 # no change to TRAIN/HOLD, physiological clearance or science catalogue.
 R196966_SCHEMA = 'NOVA-R196.9.66-OBSERVED-IDENTITY-AND-RHYTHM-1'
 R196968_SCHEMA = 'NOVA-R196.9.68-VERIFIED-MICRO-FAMILY-COOLDOWN-1'
+R196968_RECENT_DAYS = 4  # coaching diversity only; not a physiological recovery threshold
 _R196966_TRUSTED_ACTIVITY_SOURCES = frozenset({
     'ICU_RAW_WATTS_30_15', 'ICU_INTERVALS_CANONICAL', 'DEVICE_LAPS',
     'ORIGINAL_ACTIVITY_FIT_LAP', 'ORIGINAL_FIT_LAPS'})
@@ -59968,7 +60041,7 @@ def _r196966_recent_exposures(evidence_ledger, candidate_date):
             days = (target - day).days
         except (TypeError, ValueError):
             continue
-        if not 0 <= days <= 4:
+        if not 0 <= days <= R196968_RECENT_DAYS:
             continue
         observed = event.get('repeatability') or {}
         # RESOLVED + a measured cadence / structure is required. Mere same
@@ -71071,7 +71144,7 @@ APP_VERSION += ' · INC139 EXECUTION LINK UI + CONCISE PLANNED-ONLY RECOVERY'
 # Scope: read-only, owner-scoped canonical observation replay. No retrospective
 # prescription fulfillment, no watt reconstruction, no new quality issuance.
 INC140_SCHEMA = 'NOVA-INC140-VERIFIED-EXPOSURE-FUTURE-COHERENCE-1'
-INC140_RECENT_DAYS = 28   # restrict repetition within the active evidence horizon
+INC140_RECENT_DAYS = R196968_RECENT_DAYS  # same diversity policy; 28-day evidence horizon unchanged
 INC140_TRUST_SOURCES = frozenset(('DEVICE_LAPS','ICU_INTERVALS_CANONICAL'))
 _INC140_PRIOR_FUTURE = _nova_inc050_future_quality
 _INC140_PRIOR_CARD3 = _nova_r1969104_canonical_card3
@@ -71191,8 +71264,8 @@ def _inc178_conflicting_band_source(evidence_ledger, blocks, band):
 def _inc140_candidate_replay(evidence_ledger, blocks, workout_id, snapshot_date):
     """Compare the *complete* observed index, not just the last HARD.
 
-    Only an exact canonical STANDARD/SUSTAINED work/recovery structure may
-    withhold a duplicate future advisory. Preload is deliberately UNKNOWN:
+    An exact STANDARD/SUSTAINED structure or the existing resolved MICRO
+    exposure policy may withhold a duplicate future advisory. Preload is UNKNOWN:
     matching repetitions does not prove it happened or imply a new lever.
     """
     base={'schema':INC140_SCHEMA,'read_only':True,
@@ -71201,6 +71274,15 @@ def _inc140_candidate_replay(evidence_ledger, blocks, workout_id, snapshot_date)
           'blocks_future_card':False,'retrospective_fulfillment':False,
           'preload_verified':False,'history_complete':False,'matches':[]}
     tpl = _R19696_LIBRARY_INDEX.get(str(workout_id or ''))
+    if isinstance(tpl, dict) and str(tpl.get('pattern') or '').upper() == 'MICRO_30_15':
+        # Same verified-exposure policy as chronological selection; not proof
+        # of equal grouping, completed prescription or physiological recovery.
+        match = _r196966_named_exposure({'nova_workout_id':workout_id}, evidence_ledger, snapshot_date)
+        if match:
+            return dict(base,state=match['type'],blocks_future_card=True,
+                matches=[dict(match,days_ago=match['days_before_candidate'])],matched_count=1,
+                candidate_workout_id=str(workout_id),reason='RECENT_MICRO_EXPOSURE_DIVERSITY_POLICY')
+        return base
     if not isinstance(tpl, dict) or str(tpl.get('pattern') or '').upper() not in {'STANDARD','SUSTAINED'}:
         return dict(base, state='TEMPLATE_NOT_COMPARABLE')
     try:
@@ -71342,10 +71424,9 @@ def _inc140_safe_card3(card, proof):
         execution_clearance='NOT_CLEARED_FOR_EXECUTION',
         structure=None,execution=None,purpose=None,phases=[],
         personalized_watts=None,power_source=None,
-        reason=('Nova has verified a comparable repeated-work session in the recent activity '
-                'history. The future candidate would repeat its work/recovery structure '
-                'without a separately verified new training lever; a distinct quality '
-                'must pass the canonical selector and day-of checks.'),
+        reason=('Recent resolved activity evidence triggers the shared coaching diversity policy. '
+                'A distinct candidate must pass the canonical selector and day-of checks. '
+                'This is not a physiological recovery veto or proof of prescription fulfillment.'),
         goal_explanation=('Recent verified repeated work is recorded, but no new distinct '
                           'hard workout has been cleared. Continue the currently issued '
                           'easy/recovery guidance and reassess at the next Snapshot.'),
@@ -71427,7 +71508,7 @@ APP_VERSION += ' · INC140 VERIFIED HISTORY + NO-LOOP FUTURE GUARD'
 # repeatability proof: INC140 remains the sole structural proof/reselection
 # path. Do not edit canonical science, signed offers, ledger, Intervals or DB.
 INC143_SCHEMA = 'NOVA-INC143-RECENT-NAMED-QUALITY-DIRECTION-1'
-INC143_NAMED_WINDOW_DAYS = 7
+INC143_NAMED_WINDOW_DAYS = R196968_RECENT_DAYS
 _INC143_PRIOR_UI = _v4891_prepare_snapshot_for_ui
 _INC143_PRIOR_BIND = _r142_report_binding
 
@@ -72137,7 +72218,7 @@ def _inc146_retry_reason(plan, ledger, evidence_ledger, snapshot_day, owner_user
         return 'CONFLICTING_OBSERVED_DOSE_SOURCE', None
     exposure = _inc140_candidate_replay(evidence_ledger, None, wid, snapshot_day)
     if exposure.get('blocks_future_card'):
-        return 'RECENT_VERIFIED_SAME_STRUCTURE', exposure
+        return exposure['state'], exposure
     named = _inc143_recent_named_completion({
         'microcycle_ledger': ledger, 'inc140_snapshot_date': snapshot_day}, wid)
     if named:
@@ -72226,9 +72307,10 @@ def _inc150_preselection_exposures(goal, dimension, ledger, evidence_ledger, sna
             continue
         mechanical = _inc140_candidate_replay(evidence_ledger, blocks, wid, snapshot_day)
         if mechanical.get('blocks_future_card') is True:
-            excluded[wid] = 'RECENT_VERIFIED_SAME_STRUCTURE'
-            audit.append({'workout_id': wid, 'reason': 'RECENT_VERIFIED_SAME_STRUCTURE',
-                          'evidence_level': 'VERIFIED_WORK_AND_RECOVERY',
+            excluded[wid] = mechanical['state']
+            audit.append({'workout_id': wid, 'reason': mechanical['state'],
+                          'evidence_level': ('VERIFIED_WORK_AND_RECOVERY' if mechanical['state']=='RECENT_VERIFIED_SAME_STRUCTURE'
+                                             else 'RESOLVED_RECENT_EXPOSURE_NOT_CANONICAL_FULFILLMENT'),
                           'observed_dates': sorted({str(x.get('date')) for x in
                               (mechanical.get('matches') or []) if isinstance(x,dict)})})
             continue
