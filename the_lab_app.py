@@ -46615,7 +46615,7 @@ def _v503_scientific_progression(goal_key, roadmap=None, ledger=None, session_pr
                 continue
             try:days=(next_day-date.fromisoformat(str(completed.get('actual_date') or '')[:10])).days
             except (ValueError,TypeError):continue
-            if not 0<days<=4:continue
+            if not 0<days<=R196968_RECENT_DAYS:continue
             performed=float(_v109_template_total_quality_min(tpl) or 0)
             lateral=any(other.get('id')!=workout_id and other.get('goal')==str(goal_key or '').upper()
                 and 'RACE_TRANSFER' in set(other.get('dimensions') or ())
@@ -48877,6 +48877,10 @@ def _v19693_race_purpose_candidates(goal, dimension, slot, evidence_ledger):
             latest_day = max(latest_day, d) if latest_day else d
         except (ValueError, TypeError):
             pass
+    try:
+        latest_day = date.fromisoformat(str((slot or {}).get("date") or "")[:10])
+    except (TypeError, ValueError):
+        pass
     ranked = []
     for template in _NOVA_WORKOUT_LIBRARY:
         if (str(template.get("goal") or "").upper() != goal
@@ -48898,7 +48902,7 @@ def _v19693_race_purpose_candidates(goal, dimension, slot, evidence_ledger):
                 age = (latest_day - date.fromisoformat(str(evt.get("date") or "")[:10])).days
             except (ValueError, TypeError, AttributeError):
                 continue
-            if 0 <= age <= 14:
+            if 0 <= age <= R196968_RECENT_DAYS:
                 duplicate = True
                 break
         if duplicate:
@@ -49011,6 +49015,46 @@ def _v109_select_workout_template(goal, dimension, evidence_ledger=None, trainin
                         "previous_candidate": (t or {}).get("id") if isinstance(t, dict) else None,
                         "rule": "Changing recovery/power context only in wording cannot create transfer evidence."}})
         return dict(selected), base
+    # The existing INC100 witness separates verified base repeats from a
+    # novel preloaded race context. Apply that same bounded proof here too,
+    # only after the variable-mechanics catalogue has been exhausted.
+    scope = _r1962_power_scope.get() or {}
+    day = str((slot or {}).get('date') or scope.get('as_of') or '')[:10]
+    try:
+        candidate_day = date.fromisoformat(day)
+    except (TypeError, ValueError):
+        candidate_day = None
+    if goal in {'POWER_5', 'VO2MAX'} and scope and candidate_day is not None:
+        inherited = set(_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get())
+        eligible = set()
+        for candidate in _NOVA_WORKOUT_LIBRARY:
+            if (candidate.get('goal') != goal or candidate.get('pattern') != 'STANDARD'
+                    or dim not in set(candidate.get('dimensions') or ())
+                    or candidate.get('adaptive_only') or candidate['id'] in inherited):
+                continue
+            band = _v1943_band(candidate, evidence_ledger, scope.get('ftp_anchor'), day, dim)
+            proof = _nova_inc083_science_replay({'nova_workout_id':candidate['id'],
+                'nova_prescription_dimension':dim, 'power_prescription':band},
+                evidence_ledger, scope.get('ftp_anchor'), scope.get('roadmap'),
+                today=candidate_day)
+            if (proof.get('accepted') is True and proof.get('inc100_numeric_repeat_dose')
+                    == 'VERIFIED_BASE_REPEATS_NEW_PRELOAD_EXPLORATORY'
+                    and not _inc178_conflicting_band_source(evidence_ledger, (), band)):
+                eligible.add(candidate['id'])
+        if eligible:
+            token = _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(inherited | {
+                x['id'] for x in _NOVA_WORKOUT_LIBRARY if x['id'] not in eligible}))
+            try:
+                candidate, meta = _r19693_library_before(goal, dim,
+                    evidence_ledger=evidence_ledger, training_definitions=training_definitions, slot=slot)
+            finally:
+                _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+            if isinstance(candidate, dict) and candidate.get('id') in eligible:
+                base = dict(meta or {}, purpose_consistency={
+                    'schema':R19693_SCHEMA, 'result':'VERIFIED_BASE_REPEATS_NEW_PRELOAD_EXPLORATORY',
+                    'dimension':dim, 'pattern':candidate['pattern'], 'selected_id':candidate['id'],
+                    'prior_transfer_evidence_established':transfer_established})
+                return candidate, base
     base["reason"] = "R19693_NO_STRUCTURAL_TRANSFER_CANDIDATE"
     base["purpose_consistency"] = {"schema": R19693_SCHEMA, "result": "NO_SUPPORTED_STRUCTURE",
         "dimension": dim, "previous_candidate": (t or {}).get("id") if isinstance(t, dict) else None,
@@ -58653,7 +58697,7 @@ def _nova_r196959_recent_same_structure(dose, evidence_ledger, target_day):
         try:
             day = date.fromisoformat(str(event['date'])[:10])
             days = (when - day).days
-            if not 0 <= days <= 4:
+            if not 0 <= days <= R196968_RECENT_DAYS:
                 continue
             if (int(event['reps']) != nr or
                 abs(float(event['interval_secs']) - nw) > 2 or
@@ -59954,6 +59998,7 @@ def _nova_r196956_build_offer(*args, **kwargs):
 # no change to TRAIN/HOLD, physiological clearance or science catalogue.
 R196966_SCHEMA = 'NOVA-R196.9.66-OBSERVED-IDENTITY-AND-RHYTHM-1'
 R196968_SCHEMA = 'NOVA-R196.9.68-VERIFIED-MICRO-FAMILY-COOLDOWN-1'
+R196968_RECENT_DAYS = 4  # coaching diversity only; not a physiological recovery threshold
 _R196966_TRUSTED_ACTIVITY_SOURCES = frozenset({
     'ICU_RAW_WATTS_30_15', 'ICU_INTERVALS_CANONICAL', 'DEVICE_LAPS',
     'ORIGINAL_ACTIVITY_FIT_LAP', 'ORIGINAL_FIT_LAPS'})
@@ -59996,7 +60041,7 @@ def _r196966_recent_exposures(evidence_ledger, candidate_date):
             days = (target - day).days
         except (TypeError, ValueError):
             continue
-        if not 0 <= days <= 4:
+        if not 0 <= days <= R196968_RECENT_DAYS:
             continue
         observed = event.get('repeatability') or {}
         # RESOLVED + a measured cadence / structure is required. Mere same
@@ -71099,7 +71144,7 @@ APP_VERSION += ' · INC139 EXECUTION LINK UI + CONCISE PLANNED-ONLY RECOVERY'
 # Scope: read-only, owner-scoped canonical observation replay. No retrospective
 # prescription fulfillment, no watt reconstruction, no new quality issuance.
 INC140_SCHEMA = 'NOVA-INC140-VERIFIED-EXPOSURE-FUTURE-COHERENCE-1'
-INC140_RECENT_DAYS = 28   # restrict repetition within the active evidence horizon
+INC140_RECENT_DAYS = R196968_RECENT_DAYS  # same diversity policy; 28-day evidence horizon unchanged
 INC140_TRUST_SOURCES = frozenset(('DEVICE_LAPS','ICU_INTERVALS_CANONICAL'))
 _INC140_PRIOR_FUTURE = _nova_inc050_future_quality
 _INC140_PRIOR_CARD3 = _nova_r1969104_canonical_card3
@@ -71219,8 +71264,8 @@ def _inc178_conflicting_band_source(evidence_ledger, blocks, band):
 def _inc140_candidate_replay(evidence_ledger, blocks, workout_id, snapshot_date):
     """Compare the *complete* observed index, not just the last HARD.
 
-    Only an exact canonical STANDARD/SUSTAINED work/recovery structure may
-    withhold a duplicate future advisory. Preload is deliberately UNKNOWN:
+    An exact STANDARD/SUSTAINED structure or the existing resolved MICRO
+    exposure policy may withhold a duplicate future advisory. Preload is UNKNOWN:
     matching repetitions does not prove it happened or imply a new lever.
     """
     base={'schema':INC140_SCHEMA,'read_only':True,
@@ -71229,6 +71274,15 @@ def _inc140_candidate_replay(evidence_ledger, blocks, workout_id, snapshot_date)
           'blocks_future_card':False,'retrospective_fulfillment':False,
           'preload_verified':False,'history_complete':False,'matches':[]}
     tpl = _R19696_LIBRARY_INDEX.get(str(workout_id or ''))
+    if isinstance(tpl, dict) and str(tpl.get('pattern') or '').upper() == 'MICRO_30_15':
+        # Same verified-exposure policy as chronological selection; not proof
+        # of equal grouping, completed prescription or physiological recovery.
+        match = _r196966_named_exposure({'nova_workout_id':workout_id}, evidence_ledger, snapshot_date)
+        if match:
+            return dict(base,state=match['type'],blocks_future_card=True,
+                matches=[dict(match,days_ago=match['days_before_candidate'])],matched_count=1,
+                candidate_workout_id=str(workout_id),reason='RECENT_MICRO_EXPOSURE_DIVERSITY_POLICY')
+        return base
     if not isinstance(tpl, dict) or str(tpl.get('pattern') or '').upper() not in {'STANDARD','SUSTAINED'}:
         return dict(base, state='TEMPLATE_NOT_COMPARABLE')
     try:
@@ -71370,10 +71424,9 @@ def _inc140_safe_card3(card, proof):
         execution_clearance='NOT_CLEARED_FOR_EXECUTION',
         structure=None,execution=None,purpose=None,phases=[],
         personalized_watts=None,power_source=None,
-        reason=('Nova has verified a comparable repeated-work session in the recent activity '
-                'history. The future candidate would repeat its work/recovery structure '
-                'without a separately verified new training lever; a distinct quality '
-                'must pass the canonical selector and day-of checks.'),
+        reason=('Recent resolved activity evidence triggers the shared coaching diversity policy. '
+                'A distinct candidate must pass the canonical selector and day-of checks. '
+                'This is not a physiological recovery veto or proof of prescription fulfillment.'),
         goal_explanation=('Recent verified repeated work is recorded, but no new distinct '
                           'hard workout has been cleared. Continue the currently issued '
                           'easy/recovery guidance and reassess at the next Snapshot.'),
@@ -71455,7 +71508,7 @@ APP_VERSION += ' · INC140 VERIFIED HISTORY + NO-LOOP FUTURE GUARD'
 # repeatability proof: INC140 remains the sole structural proof/reselection
 # path. Do not edit canonical science, signed offers, ledger, Intervals or DB.
 INC143_SCHEMA = 'NOVA-INC143-RECENT-NAMED-QUALITY-DIRECTION-1'
-INC143_NAMED_WINDOW_DAYS = 7
+INC143_NAMED_WINDOW_DAYS = R196968_RECENT_DAYS
 _INC143_PRIOR_UI = _v4891_prepare_snapshot_for_ui
 _INC143_PRIOR_BIND = _r142_report_binding
 
@@ -72165,7 +72218,7 @@ def _inc146_retry_reason(plan, ledger, evidence_ledger, snapshot_day, owner_user
         return 'CONFLICTING_OBSERVED_DOSE_SOURCE', None
     exposure = _inc140_candidate_replay(evidence_ledger, None, wid, snapshot_day)
     if exposure.get('blocks_future_card'):
-        return 'RECENT_VERIFIED_SAME_STRUCTURE', exposure
+        return exposure['state'], exposure
     named = _inc143_recent_named_completion({
         'microcycle_ledger': ledger, 'inc140_snapshot_date': snapshot_day}, wid)
     if named:
@@ -72254,9 +72307,10 @@ def _inc150_preselection_exposures(goal, dimension, ledger, evidence_ledger, sna
             continue
         mechanical = _inc140_candidate_replay(evidence_ledger, blocks, wid, snapshot_day)
         if mechanical.get('blocks_future_card') is True:
-            excluded[wid] = 'RECENT_VERIFIED_SAME_STRUCTURE'
-            audit.append({'workout_id': wid, 'reason': 'RECENT_VERIFIED_SAME_STRUCTURE',
-                          'evidence_level': 'VERIFIED_WORK_AND_RECOVERY',
+            excluded[wid] = mechanical['state']
+            audit.append({'workout_id': wid, 'reason': mechanical['state'],
+                          'evidence_level': ('VERIFIED_WORK_AND_RECOVERY' if mechanical['state']=='RECENT_VERIFIED_SAME_STRUCTURE'
+                                             else 'RESOLVED_RECENT_EXPOSURE_NOT_CANONICAL_FULFILLMENT'),
                           'observed_dates': sorted({str(x.get('date')) for x in
                               (mechanical.get('matches') or []) if isinstance(x,dict)})})
             continue
