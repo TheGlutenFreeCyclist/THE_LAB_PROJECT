@@ -66841,7 +66841,8 @@ def _nova_inc056_plan_result(owner_user_id, decision, road, evidence_ledger,
     """
     plan = _INC088_PLAN_PREVIOUS(owner_user_id,decision,road,evidence_ledger,
         training_definitions,planning_context,training_state,active_offer)
-    if not isinstance(plan,dict) or plan.get('status') != 'PLANNED_NOT_CLEARED':
+    if not isinstance(plan,dict) or (plan.get('status') != 'PLANNED_NOT_CLEARED'
+            and plan.get('reason_codes') != ['CANONICAL_SELECTOR_NO_SCIENTIFIC_CANDIDATE']):
         return plan  # Existing authenticated offer, injury, other veto unchanged.
     goal = str(plan.get('goal_key') or '').upper()
     dim = str(plan.get('dimension') or '').upper()
@@ -66878,7 +66879,7 @@ def _nova_inc056_plan_result(owner_user_id, decision, road, evidence_ledger,
             reason_codes=['INVALID_CANONICAL_TIME_REQUIREMENT'],
             workout=None,personalized_watts=None)
         return out
-    out.update(workout_id=wid,
+    out.update(status='PLANNED_NOT_CLEARED',workout_id=wid,
         mechanics={'workout_id':wid,'title':mechanics['title'],
              'structure':mechanics['structure'],'execution':mechanics['execution'],
              'purpose':mechanics['purpose'],'template_digest':digest,
