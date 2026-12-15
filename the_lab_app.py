@@ -21799,14 +21799,16 @@ def _v79_repeated_work_pattern(raw_rows, ftp=None, source="UNKNOWN", infer_work=
         bucket = max(15, int(round(int(row["moving_time"]) / 15.0) * 15))
         groups.setdefault(bucket, []).append(row)
     base_groups = [(bucket, group) for bucket, group in groups.items() if len(group) >= 3]
-    if not base_groups:
-        return None
+    # A rounding-bin boundary must not veto repetitions already within the
+    # existing duration tolerance. Retain established groups when present.
     candidates = []
-    for nominal, full in base_groups:
+    for nominal, full in (base_groups or groups.items()):
         nominal = int(nominal)
         duration_tol = max(6, int(round(0.04 * nominal)))
         full = [r for r in work_candidates if abs(int(r["moving_time"]) - nominal) <= duration_tol]
         if len(full) < 3:
+            continue
+        if not base_groups and nominal != int(round(statistics.median(r['moving_time'] for r in full)/15.0)*15):
             continue
         work_med = statistics.median(float(r["average_watts"]) for r in full)
         selected = list(full)
@@ -23108,6 +23110,13 @@ def build_previous_training_blocks(recent_activities, limit=3, activity_details=
         race_activity = _v1954_confirmed_competition(detail) or _v1954_confirmed_competition(summary)
         repeatability = None if race_activity else _v4879_repeatability_stats(analysis_intervals, interval_truth.get("source"))
         truth_reps = interval_truth.get("repeated_work_count")
+        if (not race_activity and repeatability is None and interval_truth.get('status') == 'RESOLVED'
+                and interval_truth.get('source') == 'ICU_INTERVALS_CANONICAL'):
+            # Activity Truth owns the selected rows; do not reject them again
+            # merely because the legacy statistics grouping used narrower bins.
+            observed = _v152_truth_owned_repeatability(interval_truth, detail)
+            if observed and observed.get('recovery_observation_complete') is True and observed.get('reps') == truth_reps:
+                repeatability = observed
         repeatability_conflict = bool(truth_reps and repeatability and int(repeatability.get("reps") or 0) != int(truth_reps))
         if repeatability_conflict:
             interval_truth = {**interval_truth, "status": "CONFLICT", "confidence": "NONE", "downstream_conflict": "REPEATABILITY_REP_COUNT"}
@@ -44407,11 +44416,22 @@ def compile_nova_prescription(prescription, coach_clock, training_definitions=No
         # Genuine maximal sprints are prescribed by effort and technique, not one arbitrary watt number.
         if any(t.get('id')==sid and str(t.get('pattern') or '').upper()=='SPRINT' for t in _NOVA_WORKOUT_LIBRARY):continue
         if sid!=str(candidate.get('_tl_nova_workout_id') or ''):continue
+        band=candidate.get('_tl_v1943_power_band') or {}
+        # INC095 already supplies an exact measured micro dose; do not erase it
+        # with the older relative-effort contract. Reuse its native validator.
+        measured_micro = (str((prescription or {}).get('dimension') or '').upper() == 'RACE_TRANSFER'
+            and band.get('micro_recovery_proof_schema') == INC095_SCHEMA
+            and type(band.get('target_watts')) is int
+            and all(type(band.get(k)) is int for k in ('low_watts','high_watts'))
+            and band['low_watts'] <= band['target_watts'] <= band['high_watts']
+            and _v19696_execution_contract(dict(sess, power_prescription=band,
+                prescribed_power_low=band.get('low_watts'), prescribed_power_high=band.get('high_watts'),
+                main_set=str(sess.get('main_set') or '')+' Maintain 15 s very light floats.')).get('source') == INC095_SCHEMA)
         # R196.9.3: allow a VERSIONED, evidenced self-paced race-transfer
         # protocol through the numerical R194.3 guard without fabricating
         # fixed watts. The power contract remains explicitly STRUCTURE_ONLY;
         # non-verified, improvised or non-transfer patterns still fail closed.
-        if (str((prescription or {}).get('dimension') or '').upper() in {'RACE_TRANSFER', 'VARIABLE_LOAD'}
+        if (not measured_micro and str((prescription or {}).get('dimension') or '').upper() in {'RACE_TRANSFER', 'VARIABLE_LOAD'}
                 and _v19693_authorized_relative_transfer(prescription, sess, sid)):
             sess['power_prescription'] = {
                 'schema': R19693_SCHEMA, 'state': 'STRUCTURE_ONLY_EFFORT_BASED',
@@ -44431,7 +44451,7 @@ def compile_nova_prescription(prescription, coach_clock, training_definitions=No
             sessions[i] = sess
             out['sessions'] = sessions
             continue
-        band=candidate.get('_tl_v1943_power_band') or _v1960_coupled_power_band(candidate,sess,adaptive_roadmap) or {}
+        band=band or _v1960_coupled_power_band(candidate,sess,adaptive_roadmap) or {}
         if (band.get('state')=='PRESCRIBED' and
                 band.get('source')=='CANONICAL_SELF_PACED_QUALITY' and
                 str(candidate.get('_tl_nova_workout_id') or '')==sid):
@@ -44465,7 +44485,8 @@ def compile_nova_prescription(prescription, coach_clock, training_definitions=No
             # Record vs prescription semantics remain separated: PB sentences
             # in the template are context-only; THIS explicit band is backed
             # by independent repeat-work evidence or a valid FTP starter rule.
-            label=('measured comparable work with a controlled recovery-load adjustment'
+            label=('measured same-protocol 30/15 repeats; full race-transfer context not verified' if measured_micro
+                   else 'measured comparable work with a controlled recovery-load adjustment'
                    if band.get('source')=='OBSERVED_COUPLED_RECOVERY_DOSE'
                    else ('verified same-or-longer completed intervals' if band.get('confidence')=='HIGH'
                    else ('estimated from verified slightly shorter intervals' if band.get('confidence')=='MODERATE'
@@ -44481,6 +44502,8 @@ def compile_nova_prescription(prescription, coach_clock, training_definitions=No
                            'Power shortfall must not count as failure, reduce adherence or block progression; assess structure and recovery separately. '
                            'These watts are an opening suggestion, not an upper limit; increase if sustainably comfortable. ')
             sess['main_set']=directive+_v19696_strip_conflicting_power_headers(sess.get('main_set'))
+            if measured_micro:
+                sess['main_set'] += ' Maintain 15 s very light floats.'
             # The third Upcoming quality card may lack a previously attached
             # same-duration PB. Enrich from DIRECT curve evidence, never a fit.
             work_seconds=_v1943_finite(band.get('work_seconds'),60,1800)
@@ -49202,7 +49225,8 @@ def compile_nova_prescription(prescription, coach_clock, training_definitions=No
             row.get('nova_workout_id') == prescription.get('workout_id')
             and str(row.get('intensity_class') or '').lower() == expected_class
             and (row.get('hard_spacing_relevant') or row.get('provisional_quality'))
-            and _v19693_approved_non_watt_audit(row)
+            and (_v19693_approved_non_watt_audit(row)
+                 or _v19696_execution_contract(row).get('source') == INC095_SCHEMA)
             and out.get('hard_prescription_available') is True
         )
         out['r19694_precompile_classification'] = {
