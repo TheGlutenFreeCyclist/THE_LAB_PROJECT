@@ -58269,7 +58269,17 @@ def _nova_r196956_build_offer(rows,prescription,prior,decision,clock,road,ledger
     incompatible_time_sources=0
     for kind,item in sources:
         d=_parse_duration_minutes(item.get('duration'))
-        if d is None or (max_minutes is not None and d>max_minutes+.01):
+        # A complete current dose is the scientific authority, even when
+        # its actual slot does not fit. Only mirror that exact row; the outer
+        # slot adapter must withhold timing and execution for a short slot.
+        slot = next(iter((clock or {}).get('next_slots') or []), {})
+        same_slot = (isinstance(slot,dict) and item.get('date') == slot.get('date')
+            and item.get('start_minute') == slot.get('start_minute')
+            and str(slot.get('restriction') or 'NONE').upper() == 'NONE'
+            and not slot.get('is_race') and item.get('quality_window_state') == 'OPEN'
+            and (decision or {}).get('action') == 'TRAIN'
+            and (decision or {}).get('hard_session_allowed') is True)
+        if d is None or (max_minutes is not None and d>max_minutes+.01 and not same_slot):
             incompatible_time_sources+=1
             continue
         valid.append((kind,item))
@@ -59537,7 +59547,8 @@ def _nova_r196963_offer_before(rows, prescription, prior, decision, clock, road,
         # A matching actual compiled session can be reused, but an unrelated
         # 30-minute row must not be accepted under this 80-minute envelope.
         matching_rows = [r for r in (rows or []) if isinstance(r,dict)
-            and str(r.get('date') or '')[:10] == start[:10]]
+            and str(r.get('date') or '')[:10] == start[:10]
+            and r.get('start_minute') == slot.get('start_minute')]
         prior_for_slot = prior if prev_date == start[:10] else dict(prior or {}, next_quality_offer=None)
         offer, audit = _r196963_original_offer_before(
             matching_rows, prescription, prior_for_slot, decision,
@@ -59559,31 +59570,46 @@ def _nova_r196963_offer_before(rows, prescription, prior, decision, clock, road,
         workout = offer.get('workout') or {}
         secs = _nova_r196960_number((workout.get('session_composition') or {}).get('total_seconds'))
         mins = secs/60 if secs is not None else _parse_duration_minutes(workout.get('duration'))
+        # The dose and its timing are different contracts. Do not select a
+        # different quality merely because this current row does not fit.
+        time_recheck = bool(mins is not None and mins*60 > available_seconds + .1
+            and offer.get('source') == 'CURRENT_CANONICAL_COMPILED'
+            and workout in matching_rows and workout.get('quality_window_state') == 'OPEN'
+            and (decision or {}).get('action') == 'TRAIN'
+            and (decision or {}).get('hard_session_allowed') is True)
         if (not _nova_r196956_structural_ok(workout) or mins is None
-                or mins*60 > available_seconds + .1):
+                or (mins*60 > available_seconds + .1 and not time_recheck)):
             audits.append({'slot':start,'declared_minutes':round(available_seconds/60,1),
                            'reason':'FINAL_SLOT_OR_CANONICAL_COMPILER_CONFLICT'})
             continue
         offer = dict(offer)
         audit = dict(audit or {})
-        offer['suggested_start_local'] = start
+        offer['suggested_start_local'] = None if time_recheck else start
         offer['suggested_start_confirmed'] = False
-        offer['suggested_start_source'] = 'UNCONFIRMED_LEARNED_RHYTHM'
+        offer['suggested_start_source'] = ('DURATION_RECHECK_REQUIRED' if time_recheck
+                                            else 'UNCONFIRMED_LEARNED_RHYTHM')
         offer['advisory_slot_audit'] = {
             'schema':R196963_QUALITY_SCHEMA, 'slot':start,
             'declared_minutes':round(available_seconds/60,2),
             'required_minutes':round(mins,2),
             'not_a_booking':True, 'not_execution_permission':True}
+        if time_recheck:
+            offer['advisory_slot_audit']['duration_recheck_required'] = True
         # When moving a detached quality preview to a *later* learned day,
         # never claim that calendar/hard-spacing clearance was granted.
         old_preferred = _nova_r196956_datetime(clock,road)
-        if old_preferred and start != old_preferred and offer.get('execution_authority') != 'DO_NOT_EXECUTE_NOW':
+        if time_recheck:
+            audit['time_incompatible'] = True
+            offer['duration_max_by_time'] = available_seconds/60
+            offer['time_adjustment_message'] = 'The complete dose does not fit this time window; confirm a sufficient window without shortening the prescribed work.'
+        if (time_recheck or (old_preferred and start != old_preferred)) and offer.get('execution_authority') != 'DO_NOT_EXECUTE_NOW':
             offer['execution_authority'] = 'RECHECK_REQUIRED'
-            offer['execution_message'] = ('Proposta informativa per una finestra appresa successiva: '
-                'ricontrollare disponibilità reale, recupero e autorizzazione Nova prima di eseguire.')
+            offer['execution_message'] = (('Durata completa superiore alla finestra: ' if time_recheck else
+                'Proposta informativa per una finestra appresa successiva: ')
+                + 'ricontrollare disponibilità reale, recupero e autorizzazione Nova prima di eseguire.')
         audit.update(schema=R196963_QUALITY_SCHEMA, state='PASS',
             offer_present=True, visible_in_card_3=True,
-            advisory_slot=start, declared_slot_minutes=round(available_seconds/60,2),
+            advisory_slot=None if time_recheck else start, declared_slot_minutes=round(available_seconds/60,2),
             no_extra_minutes_borrowed=True, attempts_before_offer=audits,
             execution_authority=offer.get('execution_authority'))
         return offer, audit
@@ -63790,7 +63816,10 @@ def _nova_r1969102_verified_personal_watts(workout, canonical_id):
     power = w.get('power_prescription') or {}
     duration = w.get('session_duration_feasibility') or {}
     if (not isinstance(power,dict) or power.get('state') != 'PRESCRIBED'
-        or not isinstance(duration,dict) or duration.get('state') != 'PASS'):
+        or not isinstance(duration,dict) or duration.get('state') not in {'PASS','UNASSESSED'}
+        or (duration.get('state') == 'UNASSESSED'
+            and not (_nova_inc075_valid_compiled_duration(w)
+                     and _nova_r196956_structural_ok(w)))):
         return None
     # INC082: a plausible number is NOT athlete evidence. This helper may
     # format only source types already recognized by the versioned compiler.
@@ -63930,10 +63959,8 @@ def _nova_r1969104_canonical_card3(data):
     tpl=_R19696_LIBRARY_INDEX.get(wid)
     if not isinstance(tpl,dict) or str(tpl.get('goal') or '').upper()!=goal:
         return view
-    feasibility=work.get('session_duration_feasibility') or {}
     power=work.get('power_prescription') or {}
-    if (not isinstance(feasibility,dict) or feasibility.get('state')!='PASS'
-        or not isinstance(power,dict) or power.get('state')!='PRESCRIBED'
+    if (not isinstance(power,dict) or power.get('state')!='PRESCRIBED'
         or not str(power.get('source') or '').strip()):
         return view
     watts=_nova_r1969102_verified_personal_watts(work,wid)
@@ -63948,7 +63975,9 @@ def _nova_r1969104_canonical_card3(data):
         structure=structure,execution=base['execution'],purpose=why,
         personalized_watts=watts,power_source=str(power.get('source') or ''),
         phases=_nova_r196999_phase_rows(work),
-        reason='Current canonical prescription, not an automatic Calendar appointment.')
+        reason=('Current canonical prescription; the available or estimated window is shorter than the compiled workout. Confirm sufficient time before execution.'
+                if integ.get('time_incompatible') is True else
+                'Current canonical prescription, not an automatic Calendar appointment.'))
 
 
 _r1969104_ui_before=_v4891_prepare_snapshot_for_ui
