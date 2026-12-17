@@ -60742,21 +60742,33 @@ def _nova_ranked_future_training_question(science):
     """Project the owner's existing ranked question, never re-score or select a workout.
 
     A formal checkpoint and an unscheduled ordinary quality answer different
-    questions. Only a checkpoint-only leading dimension needs this projection.
-    Missing/ambiguous rank remains an honest coverage failure. No goal fallback.
+    questions. A checkpoint or an explicitly deferred transfer question may
+    need this projection. Missing/ambiguous rank remains an honest failure.
     """
     if not isinstance(science, dict) or science.get('available') is not True:
         return None
     formal = {'REVALIDATION', 'EXTENSION_OR_REVALIDATION', 'VALIDATE'}
     current = science.get('dimension')
     goal = science.get('goal_key')
+    gate = science.get('meaningful_stimulus_gate') or {}
+    dose = science.get('dose_contract') or {}
+    # R196.1 defers the current microstructure, not the unresolved question.
+    # Keep MAINTAIN/NONE authoritative for execution; only the existing future
+    # producer may search for a distinct, measured dose under its history gates.
+    deferred = (current == 'NONE' and isinstance(gate, dict)
+        and gate.get('schema') == R1961_SCHEMA
+        and gate.get('decision') == 'NO_NEAR_DUPLICATE'
+        and gate.get('reason') == 'RECENT_FULFILLED_TRANSFER_NO_LATERAL_DOSE'
+        and gate.get('alternative_dimension') is None
+        and science.get('deferred_dimension') == 'RACE_TRANSFER'
+        and isinstance(dose, dict) and dose.get('reason') == 'NO_PURPOSEFUL_HARD_ALTERNATIVE')
     if (not isinstance(current, str) or not isinstance(goal, str)
-        or current not in formal or goal not in _V503_GOAL_GRAPH):
+        or (current not in formal and not deferred) or goal not in _V503_GOAL_GRAPH):
         return None
     ranked = science.get('ranked_questions')
     if (not isinstance(ranked, list) or not ranked
         or not all(isinstance(q, dict) for q in ranked)
-        or ranked[0].get('dimension') != current):
+        or ranked[0].get('dimension') != ('RACE_TRANSFER' if deferred else current)):
         return None
     dims = [q.get('dimension') for q in ranked]
     if not all(isinstance(d, str) and d for d in dims) or len(set(dims)) != len(dims):
