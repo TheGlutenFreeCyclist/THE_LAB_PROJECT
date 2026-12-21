@@ -25907,6 +25907,17 @@ def normalize_next_sessions(raw_sessions, clock, training_definitions=None, ftp_
             duration_display, slot, training_rhythm, coaching_contract=coaching_contract
         )
         coherence_reasons.extend(x for x in learned_envelope_reasons if x not in coherence_reasons)
+        booked = slot.get('r142_plan_id')
+        if booked and booked == raw.get('_tl_nova_workout_id'):
+            cap = _nova_quality_slot_declared_seconds(slot)
+            minutes = _parse_duration_minutes(duration_display)
+            exact = slot.get('r142_plan_seconds')
+            if type(exact) is int and cap and 0 < exact <= cap:
+                duration_display = _v19697_time_label(exact)
+                coherence_reasons.append('PRESERVED_BOOKED_DURATION')
+            elif cap and (minutes is None or minutes * 60 > cap):
+                duration_display = f"{cap // 60} min"
+                coherence_reasons.append('CONFIRMED_PLAN_DURATION_CAP')
         duration_display, duration_feasibility, duration_feasibility_reasons = _v90_session_duration_feasibility_guard(
             main_set, duration_display, slot=slot, coaching_contract=coaching_contract
         )
@@ -29399,6 +29410,10 @@ def analyze():
         adaptive_roadmap['nova_power_retest']=dict(_nova_calibration)
         if _nova_calibration.get('issue_now'):
             _nova_activate_power_retest(adaptive_roadmap,nova_decision,_nova_calibration)
+        _booking_observation = _r145_quality_intent_observation(
+            user['id'], previous_training_blocks, now=get_rome_now(),
+            latest_feedback=latest_activity_feedback)
+        _nova_reconcile_bookings(coach_clock, _booking_observation)
         snapshot_fault_stage = "NOVA_PRESCRIPTION"
         nova_prescription = build_nova_prescription(
             nova_decision, coach_clock, adaptive_roadmap=adaptive_roadmap, microcycle_ledger=microcycle_ledger,
@@ -29787,11 +29802,7 @@ def analyze():
         training_direction["nova_execution"] = _v1965_verified_quality_execution(
             microcycle_ledger, training_direction.get("started_on"), now=get_rome_now(),
             observed_blocks=progression_training_blocks)
-        # INC125: observe a saved athlete window versus verified completed work.
-        # This sidecar is built AFTER all hard decisions, without modifying them.
-        data['quality_intent_reconciliation'] = _r145_quality_intent_observation(
-            user['id'], previous_training_blocks, now=get_rome_now(),
-            latest_feedback=latest_activity_feedback)
+        data['quality_intent_reconciliation'] = _booking_observation
         # R196.9.16 shadow-only exact references in the already-fetched history.
         try:
             data['execution_reference_coverage'] = _v196916_execution_reference_coverage(
@@ -46896,6 +46907,16 @@ def _v109_select_workout_template(goal, dimension, evidence_ledger=None, trainin
         except (TypeError,ValueError):continue
         if current_day is None or not 0<(current_day-completed).days<=7:continue
         ident=str(row.get('nova_workout_id') or row.get('nova_contract_id') or '')
+        # Completed before this booking is history, never fulfillment of it.
+        # Keep the anti-loop veto unless another verified dose intervened.
+        if (ident and ident == (slot or {}).get('r142_plan_id')
+                and completed.isoformat() < slot.get('r142_saved_day','')
+                and any(isinstance(other,dict) and other.get('prescription_status') == 'FULFILLED'
+                    and other.get('executed_activity_id') and other.get('nova_workout_id')
+                    and other['nova_workout_id'] != ident
+                    and completed.isoformat() < str(other.get('actual_date') or '') < current_day.isoformat()
+                    for other in (context.get('ledger') or {}).get('prescription_history') or [])):
+            continue
         if ident:used[ident]=row
     # Reuse the existing recent-dose selector to account for observed work
     # even when the formal prescription was only created AFTER the ride.
@@ -67947,6 +67968,47 @@ def _nova_inc098_withheld(audit,reason,previous_source=None):
 
 
 def _nova_r196956_build_offer(rows,prescription,prior,decision,clock,road,
+        ledger,user_id,*args,**kwargs):
+    slot = _nova_booked_slot(clock,road,decision)
+    wid = slot.get('r142_plan_id')
+    if not wid:
+        plans = (clock or {}).get('r142_plans') or []
+        if not plans:
+            return _nova_issue_checked(rows,prescription,prior,decision,clock,road,
+                ledger,user_id,*args,**kwargs)
+        offer,audit = _nova_issue_checked(rows,prescription,prior,decision,clock,road,
+            ledger,user_id,*args,**kwargs)
+        work = (offer or {}).get('workout') or {}
+        for plan in plans:
+            if (plan.get('library') and plan.get('date') == work.get('date')
+                    and plan.get('daypart') == _r142_slot_daypart(work)
+                    and plan['workout_id'] != work.get('nova_workout_id')):
+                return None,_nova_inc098_withheld(audit,'SAVED_PLAN_NOT_REPLACED')
+        return offer,audit
+    # A prior signed offer is history, not permission to override a new booking.
+    current = next((r for r in rows or [] if isinstance(r,dict)
+        and r.get('date') == slot.get('date') and r.get('start_minute') == slot.get('start_minute')
+        and r.get('nova_workout_id') == wid and _nova_r196956_structural_ok(r)),None)
+    seconds = ((current or {}).get('session_composition') or {}).get('total_seconds')
+    if (not current or type(seconds) is not int or seconds <= 0
+            or seconds > (_nova_quality_slot_declared_seconds(slot) or 0)
+            or (slot.get('r142_plan_seconds') and seconds != slot['r142_plan_seconds'])):
+        return None,_nova_inc098_withheld({},'BOOKED_WORKOUT_NOT_CLEARED')
+    source = dict(prior or {}, next_quality_offer=None,quality_offer_integrity=None)
+    token = _nova_plan_exclusions(wid)
+    try:
+        offer,audit = _nova_issue_checked(rows,prescription,source,decision,clock,
+            road,ledger,user_id,*args,**kwargs)
+    finally:
+        _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+    if offer and (offer.get('workout_id') != wid or
+            offer.get('dose_fingerprint') != _v136_prescription_fingerprint(
+                _v4840_ledger_session_summary(current))):
+        return None,_nova_inc098_withheld(audit,'BOOKED_DOSE_MISMATCH')
+    return offer,audit
+
+
+def _nova_issue_checked(rows,prescription,prior,decision,clock,road,
         ledger,user_id,evidence_ledger=None,power_model=None,ftp_anchor=None,
         aerobic_metabolic_range=None,training_definitions=None,
         compile_arguments=None,planning_context=None,training_state=None):
@@ -68752,14 +68814,74 @@ def _nova_inc120_intent(decision, roadmap, evidence_ledger=None,
                        'a hard session until separately cleared.')}
 
 
+def _nova_reconcile_bookings(clock, observation):
+    # A verified match belongs to one daypart only. Do not consume a later
+    # booking with the same template, or count a save as an activity.
+    observed = {(row.get('workout_id'),row.get('intent_local_date'),row.get('intent_daypart'))
+                for row in ((observation or {}).get('by_activity') or {}).values()
+                if row.get('state') == 'OBSERVED_AFTER_SAVED_AVAILABILITY'}
+    if not observed or not clock.get('r142_plans'):
+        return
+    clock['r142_plans'] = [p for p in clock['r142_plans']
+        if (p['workout_id'],p['date'],p['daypart']) not in observed]
+    for slot in clock.get('next_slots') or []:
+        if isinstance(slot,dict) and (slot.get('r142_plan_id'),slot.get('date'),
+                _r142_slot_daypart(slot)) in observed:
+            for field in ('r142_plan_id','r142_saved_day','r142_plan_seconds'):
+                slot.pop(field,None)
+
+
+def _nova_plan_exclusions(wid):
+    return _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(
+        _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get() | frozenset(
+            t['id'] for t in _NOVA_WORKOUT_LIBRARY if t['id'] != wid))
+
+
+def _nova_booked_slot(clock, road, decision):
+    # A booking can constrain a permissible choice, never create clearance.
+    if (not (clock or {}).get('r142_plans') or (decision or {}).get('action') != 'TRAIN'
+            or decision.get('hard_session_allowed') is not True):
+        return {}
+    idx = (_v84_quality_slot_match(clock, road) or {}).get('index')
+    slots = clock.get('next_slots') or []
+    slot = slots[idx] if type(idx) is int and 0 <= idx < len(slots) else {}
+    wid = (slot or {}).get('r142_plan_id')
+    if (wid and slot.get('restriction') == 'NONE' and not slot.get('is_race')
+            and slot.get('r142_intent_kind') == 'PLAN'
+            and (_R19696_LIBRARY_INDEX.get(wid) or {}).get('goal') == decision.get('goal_key')):
+        return slot
+    return {}
+
+
 def build_nova_prescription(nova_decision, coach_clock, adaptive_roadmap=None,
         microcycle_ledger=None, evidence_ledger=None, power_model=None,
         ftp_anchor=None, aerobic_metabolic_range=None, training_definitions=None):
-    result = _INC120_BEFORE_PRODUCER(nova_decision, coach_clock,
-        adaptive_roadmap=adaptive_roadmap, microcycle_ledger=microcycle_ledger,
-        evidence_ledger=evidence_ledger, power_model=power_model,
-        ftp_anchor=ftp_anchor, aerobic_metabolic_range=aerobic_metabolic_range,
-        training_definitions=training_definitions)
+    slot = _nova_booked_slot(coach_clock, adaptive_roadmap, nova_decision)
+    wid = slot.get('r142_plan_id')
+    token = _nova_plan_exclusions(wid) if wid else None
+    try:
+        result = _INC120_BEFORE_PRODUCER(nova_decision, coach_clock,
+            adaptive_roadmap=adaptive_roadmap, microcycle_ledger=microcycle_ledger,
+            evidence_ledger=evidence_ledger, power_model=power_model,
+            ftp_anchor=ftp_anchor, aerobic_metabolic_range=aerobic_metabolic_range,
+            training_definitions=training_definitions)
+    finally:
+        if token is not None:
+            _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.reset(token)
+    if wid and isinstance(result,dict):
+        limit = _nova_quality_slot_declared_seconds(slot)
+        required = _nova_quality_template_required_seconds(_R19696_LIBRARY_INDEX[wid],result.get('dimension'))
+        archived = slot.get('r142_plan_seconds')
+        conflict = (not limit or not required or required > limit
+                    or (type(archived) is int and not required <= archived <= limit))
+        mismatch = result.get('status') == 'PRESCRIBED' and result.get('workout_id') != wid
+        if conflict or mismatch:
+            reason = 'BOOKING_DURATION_CONFLICT' if conflict else 'BOOKING_IDENTITY_CONFLICT'
+            return dict(result, status='EASY_ONLY', workout_id=None, contract_id=None,
+                hard_prescription_available=False, selected_slot_index=None,
+                fail_closed_reason=reason, sessions=[], raw_sessions=[
+                    _v84_easy_raw(x,nova_decision) for x in coach_clock['next_slots']])
+        return result
     if not isinstance(result, dict) or result.get('status') == 'PRESCRIBED':
         return result
     intent = _nova_inc120_intent(nova_decision, adaptive_roadmap,
@@ -69024,8 +69146,8 @@ def _r142_intents(owner_id):
     rows = _data_execute(owner_id,
         'SELECT id, note, start_date, created_at_utc FROM planning_items '
         'WHERE user_id=? AND kind=? AND active=1 AND note LIKE ? '
-        'ORDER BY created_at_utc DESC LIMIT 100',
-        (str(owner_id), 'OTHER', _R142_PREFIX + '%'), fetch=True)
+        'ORDER BY CASE WHEN start_date>=? THEN 0 ELSE 1 END, created_at_utc DESC, id LIMIT 500',
+        (str(owner_id), 'OTHER', _R142_PREFIX + '%',get_rome_now().date().isoformat()), fetch=True)
     intents = []
     for row in rows or []:
         try:
@@ -69158,7 +69280,7 @@ def _r142_write_intent(owner_id, obj):
         '(id,user_id,created_at_utc,kind,title,note,start_date,end_date,'
         'restriction_type,active) VALUES (?,?,?,?,?,?,?,?,?,1) '
         'ON CONFLICT(id) DO UPDATE SET note=excluded.note, '
-        'start_date=excluded.start_date,end_date=excluded.end_date,active=1' + owner_guard,
+        'created_at_utc=excluded.created_at_utc,start_date=excluded.start_date,end_date=excluded.end_date,active=1' + owner_guard,
         (item_id,str(owner_id),_now_utc_text(),'OTHER',
          'NOVA quality availability (not Calendar)',note,target,target,'NONE'))
     return item_id
@@ -69178,11 +69300,33 @@ def _r142_slot_daypart(slot):
 def _r142_adjust_slots(clock, intents, now=None):
     if not isinstance(clock, dict):
         return clock
-    today = (now or get_rome_now()).date()
+    now = now or get_rome_now()
+    today = now.date()
     recent = sorted((i for i in intents if isinstance(i, dict)),
                     key=lambda i: str(i.get('saved_at_utc') or ''), reverse=True)
     usual = next((i for i in recent if i['kind']=='TOO_LONG' and i['scope']=='USUAL'), None)
-    once = [i for i in recent if i['scope']=='ONCE']
+    once = [i for i in recent if i.get('scope')=='ONCE' and _inc138_is_future_window(i, now)]
+    plans = {}
+    for item in once:
+        if item.get('kind') != 'PLAN':
+            continue
+        key = (item.get('local_date'),item.get('daypart'))
+        if key in plans:
+            continue
+        wid = str(item.get('workout_id') or '')
+        template = _R19696_LIBRARY_INDEX.get(wid) or {}
+        if (not wid or _v19699_number(item.get('minutes'),15,360) is None
+                or (template and template.get('goal') != item.get('goal_key'))):
+            continue
+        saved = _inc138_snapshot_clock({'generated_at_utc':item.get('saved_at_utc')})
+        archive = item.get('archived_workout')
+        archive = archive if isinstance(archive,dict) else {}
+        plans[key] = dict(workout_id=wid, date=key[0], daypart=key[1],
+            title=archive.get('title') or template.get('title') or wid,
+            minutes=item.get('minutes'), saved_day=saved.date().isoformat() if saved else '',
+            total_seconds=archive.get('total_seconds'), goal=item.get('goal_key'),
+            library=bool(template and not template.get('adaptive_only')
+                         and not str(template.get('pattern') or '').startswith('ENDURANCE')))
     out = dict(clock)
     trace = []
     slots = []
@@ -69192,11 +69336,15 @@ def _r142_adjust_slots(clock, intents, now=None):
             slots.append(original)
             continue
         s = dict(original)
+        s.pop('r142_plan_id', None)
+        s.pop('r142_saved_day', None)
+        s.pop('r142_plan_seconds', None)
         day = str(s.get('date') or '')[:10]
         part = _r142_slot_daypart(s)
         rule = next((i for i in once if i.get('local_date') == day
                      and i.get('daypart') == part
                      and (day, part) not in consumed_windows), None)
+        plan = plans.get((day,part)) if (day,part) not in consumed_windows else None
         # Do not add a slot, move its start, override a Calendar commitment,
         # relax blackout / injury restrictions, or manufacture confidence.
         if not rule:
@@ -69215,15 +69363,26 @@ def _r142_adjust_slots(clock, intents, now=None):
                 s['duration_hint_label'] = '%s min (athlete-confirmed intent)' % round(new, 1)
                 s['r142_availability_source'] = 'ATHLETE_INTENT_NOT_ACTIVITY'
                 s['r142_intent_kind'] = rule['kind']
+                if plan and plan['library'] and not s.get('is_race'):
+                    new = min(new, float(plan['minutes']))
+                    s.update(r142_plan_id=plan['workout_id'],r142_saved_day=plan['saved_day'],
+                        r142_plan_seconds=plan['total_seconds'], r142_intent_kind='PLAN',
+                        duration_hint_min=new, duration_hint_label='%g min (planned)' % new)
+                    plan['start_minute'] = s.get('start_minute')
                 s['r142_confirmed_availability_minutes'] = round(new, 1)
                 s['duration_estimate_not_availability'] = False
                 if rule.get('scope') == 'ONCE':
                     consumed_windows.add((day, part))
                 trace.append({'date': day, 'daypart': part, 'kind': rule['kind'],
                               'minutes': round(new, 1), 'scope': rule['scope'],
+                              'workout_id': s.get('r142_plan_id'),
                               'scientific_clearance': False})
         slots.append(s)
     out['next_slots'] = slots
+    if plans:
+        out['r142_plans'] = list(plans.values())
+    else:
+        out.pop('r142_plans',None)
     out['r142_availability_intent_audit'] = {
         'schema': R142_AVAILABILITY_SCHEMA, 'training_engine_only': True,
         'rhythm_learning_unchanged': True, 'observed_activity_created': False,
@@ -69440,7 +69599,13 @@ def r142_quality_intent():
         prior = None
         reuse_archived_plan = False
         if kind == 'PLAN':
-            prior = _inc138_current_plan(_r142_intents(owner), binding['workout_id'],
+            existing_plans = _r142_intents(owner)
+            if any(i.get('kind') == 'PLAN' and i.get('scope') == 'ONCE'
+                   and i.get('goal_key') == binding['goal'] and i.get('local_date') == day
+                   and i.get('daypart') == part and i.get('workout_id') != binding['workout_id']
+                   for i in existing_plans):
+                raise ValueError('Another workout is already planned for this period. Move it or choose another period.')
+            prior = _inc138_current_plan(existing_plans, binding['workout_id'],
                                          binding['goal'], report)
             same_choice = (prior and prior.get('local_date') == day
                            and prior.get('daypart') == part
@@ -71054,7 +71219,24 @@ for _inc138_original in (
 _INC138_TOAST_ANCHOR = "{% if request.args.get('notice') %}<div class=\"v13-toast\""
 assert HOME_PAGE.count(_INC138_TOAST_ANCHOR) == 1, 'INC138_TOAST_ANCHOR_DRIFT'
 HOME_PAGE = HOME_PAGE.replace(_INC138_TOAST_ANCHOR,
-    '''{% if nova_planning_toast and not is_preview and not download_mode %}
+    '''{% if data and data.coach_clock and not is_preview %}
+{% for booked in data.coach_clock.r142_plans or [] %}
+{% set plancheck = namespace(matched=false) %}
+{% for row in data.next_sessions or [] %}
+{% if booked.start_minute is defined and row.date == booked.date and row.start_minute == booked.start_minute and row.nova_workout_id == booked.workout_id %}{% set plancheck.matched = true %}{% endif %}
+{% endfor %}
+{% if not plancheck.matched %}
+<p class="r143-planning-notice" role="status">Planned for {{ booked.date|e }} · {{ booked.daypart|title }} · {{ booked.title|e }} ({{ booked.minutes|int }} min) — not confirmed.
+{% if not booked.library %}This session requires separate confirmation.
+{% elif booked.start_minute is not defined %}No matching available slot.
+{% elif data.nova_decision and not data.nova_decision.hard_session_allowed %}Quality is currently on hold.
+{% elif data.nova_prescription and data.nova_prescription.fail_closed_reason == 'BOOKING_DURATION_CONFLICT' %}The complete workout does not fit.
+{% elif data.nova_prescription and data.nova_prescription.fail_closed_reason == 'RECENT_OBSERVED_QUALITY_ALREADY_PERFORMED' %}Recent activity matches this workout.
+{% else %}Nova could not verify this workout for the selected period.{% endif %}
+A different suggestion does not replace your saved plan.</p>
+{% endif %}
+{% endfor %}{% endif %}
+{% if nova_planning_toast and not is_preview and not download_mode %}
 <div class="v13-toast" id="v13-toast" role="status" aria-live="polite">
   <span class="v13-toast-icon">✓</span>
   <div><strong>{{ nova_planning_toast.heading|e }}</strong><small>{{ nova_planning_toast.detail|e }}</small></div>
@@ -72422,6 +72604,13 @@ def _nova_inc050_future_quality(owner_user_id, decision, clock, road, ledger,
     historic, historic_audit = ({}, []) if skip else _inc150_preselection_exposures(
         goal, dim, ledger, evidence_ledger, today, owner_user_id=owner_user_id)
     inherited = set(_NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get())
+    pending = [p for p in (clock or {}).get('r142_plans') or []
+               if p.get('library') and p.get('goal') == goal and p.get('start_minute') is not None]
+    if pending and not active_offer:
+        first_plan = min(pending,key=lambda p:(p['date'],
+            ('MORNING','AFTERNOON','EVENING').index(p['daypart'])))
+        inherited.update(t['id'] for t in _NOVA_WORKOUT_LIBRARY
+                         if t.get('id') != first_plan['workout_id'])
     token = _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(inherited | set(historic)))
     try:
         first = original()
@@ -74451,7 +74640,7 @@ def _r142_report_binding(report, owner_id, target=None, prepared=None):
         payload.encode('utf-8'), hashlib.sha256).hexdigest())
 
 APP_VERSION += ' · INC178 R14 CARD3 SAVED DOSE BINDING (OFFLINE NO-GO)'
-APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT (OFFLINE CANDIDATE)'
+APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT · INC179 SAVED QUALITY CONTINUITY'
 
 
 if __name__ == "__main__":
