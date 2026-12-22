@@ -3908,6 +3908,8 @@ font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",
   <p style="font-size:13px;line-height:1.65;white-space:normal;margin:14px 0">{{ lf.text }}</p>
   {% if lf.prescription_link_status == 'LINKED' %}
   <p class="v4822-method">Linked to a previously issued Nova prescription.</p>
+  {% elif lf.saved_plan_match %}
+  <p class="v4822-method">Saved workout matched · {{ lf.saved_plan_match.title|e }} · {{ lf.saved_plan_match.reps }} intervals verified. No retrospective prescription issued.</p>
   {% elif lf.prescription_link_status == 'UNLINKED' %}
   <p class="v4822-method">Completed quality recorded. A link to an issued Nova prescription could not be verified.</p>
   {% endif %}
@@ -14360,6 +14362,9 @@ def _race_repeatability_from_block(block):
     if _v1954_confirmed_competition(block):
         return None
     block=block or {};rep=block.get("repeatability") or {}
+    trend = _nova_micro_trend(rep)
+    if trend is not None and (not trend or not _inc095_verified_micro_block(block)):
+        return None
     watts=[float(x) for x in (rep.get("watts") or []) if _num(x) is not None]
     interval_secs=_num(rep.get("interval_secs"));reps=int(_num(rep.get("reps")) or 0)
     truth=block.get('activity_truth') or {}
@@ -14376,6 +14381,8 @@ def _race_repeatability_from_block(block):
         if cv is None and statistics.mean(watts):cv=statistics.pstdev(watts)/statistics.mean(watts)*100
         decay=_num(rep.get("first_to_last_decay_pct"))
         if decay is None and watts[0]:decay=max(0,(watts[0]-watts[-1])/watts[0]*100)
+        if trend:
+            decay, retention = trend['decay_pct'], trend['retention_pct']
         return {"reps":reps,"interval_secs":interval_secs,"interval_label":rep.get("interval_label"),"recovery_secs":_num(rep.get("recovery_secs")),"recovery_avg_watts":_num(rep.get("recovery_avg_watts")),"watts":watts,"retention_pct":round(retention,1) if retention is not None else None,"cv_pct":round(cv,1) if cv is not None else None,"decay_pct":round(decay,1) if decay is not None else None,
                 "recovery_observation_complete":rep.get("recovery_observation_complete") is True,
                 "recovery_pair_count":rep.get("recovery_pair_count"),
@@ -14475,9 +14482,14 @@ def build_evidence_ledger(previous_training_blocks, overlay_blocks=None, goal_ke
             ret=_num(rep.get("retention_pct"));ftp=_num(b.get("ftp"));recw=_num(rep.get("recovery_avg_watts"));ratio=(recw/ftp) if ftp and recw is not None else None
             decay=_num(rep.get("decay_pct"));cv=_num(rep.get("cv_pct"));execution=b.get("execution_quality") or {};deg=execution.get("degradation") or {};badges=b.get("progression_badges") or []
             strong=bool((decay is not None and decay<=3.0) or str(deg.get("label") or "").upper() in {"EXCELLENT","GOOD","STABLE"} or any(str((x or {}).get("type") or "").upper() in {"REPEATABILITY","LATE_REP","REPEATABLE_POWER"} for x in badges if isinstance(x,dict)))
+            trend = _nova_micro_trend(b.get('repeatability') or {})
+            if trend is not None:
+                strong = bool(trend.get('strong'))
             watts=[float(x) for x in (rep.get("watts") or []) if _num(x) is not None]
             avg_w=statistics.mean(watts) if watts else _num((b.get("repeatability") or {}).get("avg_watts"));min_w=min(watts) if watts else _num((b.get("repeatability") or {}).get("min_watts"));max_w=max(watts) if watts else _num((b.get("repeatability") or {}).get("max_watts"))
             rep_event={"activity_id":b.get("activity_id"),"date":b.get("date"),"name":b.get("name"),"reps":int(_num(rep.get("reps")) or 0),"interval_secs":_num(rep.get("interval_secs")),"interval_label":rep.get("interval_label"),"recovery_secs":_num(rep.get("recovery_secs")),"recovery_avg_watts":recw,"ftp":ftp,"recovery_ratio":round(ratio,3) if ratio is not None else None,"avg_watts":round(avg_w,1) if avg_w is not None else None,"min_watts":round(min_w,1) if min_w is not None else None,"max_watts":round(max_w,1) if max_w is not None else None,"retention_raw_pct":round(ret,1) if ret is not None else None,"retention_capped_pct":round(max(0.0,min(100.0,ret)),1) if ret is not None else None,"decay_pct":round(decay,1) if decay is not None else None,"cv_pct":round(cv,1) if cv is not None else None,"strong":strong,"source":str((b.get("repeatability") or {}).get("source") or b.get("interval_structure_source") or "OBSERVED"),"activity_truth_source":truth.get("source") or b.get("interval_structure_source"),"tags":tags}
+            if trend:
+                rep_event['set_trend'] = trend
             rep_event["recovery_observation_complete"] = rep.get("recovery_observation_complete") is True
             rep_event["recovery_pair_count"] = rep.get("recovery_pair_count")
             rep_event["recovery_pair_expected"] = rep.get("recovery_pair_expected")
@@ -19129,6 +19141,9 @@ def _v4877_ai_previous_blocks_text(blocks):
                 f'{rep.get("reps")}x{rep.get("interval_label")} ' + "/".join(str(x) for x in rep.get("watts") or []) + "W" +
                 f';avg={rep.get("avg_watts")}W;spread={rep.get("spread_watts")}W;first→last={rep.get("first_to_last_delta_watts")}W/{rep.get("first_to_last_change_pct")}%'
             )
+            trend = _nova_micro_trend(rep)
+            if trend is not None:
+                rep_text = rep_text.split(';first→last=')[0] + '; ' + _nova_trend_description(trend)
         rows.append(
             '- {dt}|{tag}|{name}|{dur}|{load}|{pwr}|{hr}|{dec}|{ftp}|{pz}|{hz}|{ints}|{rep}|{cue}'.format(
                 dt=f'{b.get("date")} {b.get("time")}', tag=str(tag), name=str(b.get("name") or ""),
@@ -22010,12 +22025,59 @@ def _v4879_repeatability_stats(intervals, source=None):
     rsec=int(round(statistics.median(rec))) if rec else None; rw=round(statistics.median(recw),1) if recw else None
     return {"reps":len(watts),"interval_secs":b,"interval_label":f"{round(b/60):g} min","recovery_secs":rsec,"recovery_avg_watts":rw,"recovery_label":format_duration_label(rsec) if rsec else None,"watts":[int(round(x)) for x in watts],"avg_watts":round(avg,1),"min_watts":int(round(min(watts))),"max_watts":int(round(max(watts))),"spread_watts":int(round(max(watts)-min(watts))),"first_watts":int(round(first)),"last_watts":int(round(last)),"first_to_last_delta_watts":int(round(last-first)),"first_to_last_change_pct":round(ch,1) if ch is not None else None,"first_to_last_decay_pct":round(max(0,-ch),1) if ch is not None else None,"cv_pct":round(cv,1),"early_rep_avg_watts":round(early,1),"late_rep_avg_watts":round(late,1),"late_rep_retention_pct":round(late/early*100,1) if early else None,"source":source or "ICU_INTERVALS","recovery_observation_complete":complete,"recovery_pair_count":len(recw),"recovery_pair_expected":len(rows)-1}
 
+def _nova_set_trend(watts, n):
+    """Compare equal work windows. Never reconstruct trainer power or infer fatigue."""
+    if (type(n) is not int or not 8 <= n <= 24 or not isinstance(watts, (list, tuple))
+            or len(watts) != 2*n or any(type(w) not in (int,float) or not 70 <= w <= 1200 for w in watts)):
+        return None
+    a, b = watts[:n], watts[n:]
+    k = max(3, n//3)
+    med = statistics.median
+    sets = [med(a), med(b)]
+    early, late = [med(s[:k]) for s in (a,b)], [med(s[-k:]) for s in (a,b)]
+    retention = 100 * min(sets[1]/sets[0], late[0]/early[0], late[1]/early[1])
+    cv = statistics.pstdev(watts)/statistics.mean(watts)*100
+    return dict(set_medians_w=sets, early_w=early, late_w=late, window_reps=k,
+                decay_pct=round(max(0,100-retention),1), retention_pct=round(retention,1),
+                strong=retention >= 97 and cv <= 6)
+
+
+def _nova_micro_trend(rep):
+    # None means ordinary intervals. An empty dict means insufficient micro evidence.
+    if not (rep.get('source') == 'ICU_RAW_WATTS_30_15' or rep.get('pattern') == 'MICRO_30_15'
+            or (rep.get('interval_secs') == 30 and rep.get('recovery_secs') == 15)):
+        return None
+    n = rep.get('reps_per_set')
+    if (rep.get('source') != 'ICU_RAW_WATTS_30_15' or type(n) is not int
+            or rep.get('sets') != 2 or rep.get('reps') != 2*n
+            or rep.get('interval_secs') != 30 or rep.get('recovery_secs') != 15
+            or rep.get('micro_recovery_proof_schema') != INC095_SCHEMA
+            or rep.get('recovery_observation_complete') is not True
+            or rep.get('recovery_pair_count') != 2*n-1 or rep.get('recovery_pair_expected') != 2*n-1):
+        return {}
+    return _nova_set_trend(rep.get('watts'), n) or {}
+
+
+def _nova_trend_description(trend):
+    if not trend:
+        return 'Set consistency could not be verified.'
+    a,b = trend['set_medians_w']
+    return (f'Set medians {a:g} and {b:g} W. Largest drop within or between sets '
+            f"{trend['decay_pct']:.1f}%. Power includes trainer transitions.")
+
+
 def _v491_session_progression(blocks):
     rows=[b for b in (blocks or []) if (b or {}).get("repeatability")]; out={"available":False,"badges":[],"comparison":None}
     if not rows: return out
     cur=rows[0]; c=cur["repeatability"]; best=None; cdom=_v4883_stimulus_signature(title=cur.get("name"),family=cur.get("family")).get("domain") or "UNKNOWN"
     for old in rows[1:]:
         q=old["repeatability"]; odom=_v4883_stimulus_signature(title=old.get("name"),family=old.get("family")).get("domain") or "UNKNOWN"; wr=max(15,.05*c["interval_secs"]); cr=c.get("recovery_secs"); pr=q.get("recovery_secs")
+        trend, prior = _nova_micro_trend(c), _nova_micro_trend(q)
+        if trend is not None or prior is not None:
+            if (not trend or not prior or c['reps'] != q['reps']
+                    or not _inc095_verified_micro_block(cur) or not _inc095_verified_micro_block(old)
+                    or abs(c['set_recovery_secs']-q['set_recovery_secs']) > 90):
+                continue
         if bool(cur.get("heat"))!=bool(old.get("heat")) or bool(cur.get("quality_relevant"))!=bool(old.get("quality_relevant")) or (cdom not in {"UNKNOWN","MIXED_QUALITY"} and odom not in {"UNKNOWN","MIXED_QUALITY"} and cdom!=odom) or abs(c["interval_secs"]-q["interval_secs"])>wr or cr is None or pr is None or abs(cr-pr)>max(30,.2*max(cr,pr)) or abs(c["reps"]-q["reps"])>1: continue
         score=abs(c["interval_secs"]-q["interval_secs"])+abs(cr-pr)/2+abs(c["reps"]-q["reps"])*30+(0 if cdom==odom else 40)
         if best is None or score<best[0]: best=(score,old,q,odom)
@@ -22032,9 +22094,19 @@ def _v491_session_progression(blocks):
     def m(v): return statistics.mean(v)
     def decay(v): return max(0,(v[0]-v[-1])/v[0]*100) if v and v[0] else 0
     cm,pm=m(cw),m(pw); cd,pd=decay(cw),decay(pw); cl,pl=m(cw[-2:]),m(pw[-2:]); badges=[]; pace_ok=cw[0]>=pw[0]-3 or cm>=pm+3
+    trend = _nova_micro_trend(c)
+    if trend:
+        prior = _nova_micro_trend(q)
+        cd,pd = trend['decay_pct'],prior['decay_pct']
+        cl,pl = trend['late_w'][-1],prior['late_w'][-1]
+        pace_ok = trend['early_w'][0] >= prior['early_w'][0]-3 or cm >= pm+3
     if pace_ok and pd-cd>=1 and cm>=pm-3 and cl>=pl-3: badges.append({"type":"REPEATABILITY","icon":"🏅","label":"Repeatability improved","detail":f"Rep decay {pd:.1f}% → {cd:.1f}% · recovery {format_duration_label(c.get('recovery_secs'))}"})
     if pace_ok and cl-pl>=3: badges.append({"type":"LATE_REP","icon":"🏅","label":"Late-rep power improved","detail":f"Last-two-rep average +{round(cl-pl)} W · recovery {format_duration_label(c.get('recovery_secs'))}"})
     if cm-pm>=3 and cd<=pd+2: badges.append({"type":"REPEATABLE_POWER","icon":"🏅","label":"Repeatable power improved","detail":f"Matched-rep average +{round(cm-pm)} W · decay {cd:.1f}%"})
+    if trend:
+        badges = [badge for badge in badges if badge['type'] != 'LATE_REP' and trend['strong']]
+        for badge in badges:
+            badge['detail'] = badge['detail'].replace('Rep decay', 'Set trend')
     badges=badges[:2]; conf="HIGH" if c["reps"]==q["reps"] and cdom==odom and cdom not in {"UNKNOWN","MIXED_QUALITY"} else "MODERATE"; out["badges"]=badges; out["comparison"]={"previous_activity_id":old.get("activity_id"),"previous_date":old.get("date"),"common_reps":n,"work_secs":c["interval_secs"],"recovery_secs":c.get("recovery_secs"),"recovery_avg_watts":c.get("recovery_avg_watts"),"stimulus_domain":cdom,"previous_stimulus_domain":odom,"current_mean_watts":round(cm,1),"previous_mean_watts":round(pm,1),"current_decay_pct":round(cd,1),"previous_decay_pct":round(pd,1),"current_late_watts":round(cl,1),"previous_late_watts":round(pl,1),"confidence":conf}
     cur["progression_badges"]=badges
     return out
@@ -22060,6 +22132,9 @@ def _v491_competitive_direction(goal_key, roadmap, progression, achievements, po
     return {"available":bool(g),"state":"ADVISORY","goal_key":g,"headline":headline,"focus":focus,"next_step":nxt,"evidence":evidence[:3],"confidence":conf,"source_confidence":{"power_model":pc,"session_progression":sc},"method_note":"Deterministic advisory from power evidence, session progression and roadmap. Transfer never replaces the primary checkpoint; no phenotype or invented watt target."}
 def _v491_progression_text(x):
     if not (x or {}).get("available"): return "SESSION PROGRESSION: no comparable repeated-work evidence yet."
+    trend = _nova_micro_trend(x.get("current") or {})
+    if trend is not None:
+        return "SESSION PROGRESSION: " + _nova_trend_description(trend)
     b=(x or {}).get("badges") or []; c=(x or {}).get("current") or {}; return "SESSION PROGRESSION: "+("; ".join(z.get("label","")+" — "+z.get("detail","") for z in b) if b else f"baseline tracked: {c.get('reps')}×{c.get('interval_label')}, recovery {c.get('recovery_label') or 'unknown'}, decay {c.get('first_to_last_decay_pct')}%")
 def _v492_execution_quality(block,ledger=None):
     rep=(block or {}).get("repeatability") or {}; ws=list(rep.get("watts") or []); out={"available":False}
@@ -22267,6 +22342,9 @@ def _v503_block_science_features(blocks, evidence_ledger=None):
         if rep:
             out["repeatability_sessions"]+=1
             strong=(_rhythm_num(rep.get("first_to_last_decay_pct")) is not None and _rhythm_num(rep.get("first_to_last_decay_pct"))<=3.0) or str(deg.get("label") or "").upper() in {"EXCELLENT","GOOD","STABLE"} or any(str(x.get("type") or "").upper() in {"REPEATABILITY","LATE_REP","REPEATABLE_POWER"} for x in badges if isinstance(x,dict))
+            trend = _nova_micro_trend(rep)
+            if trend is not None:
+                strong = bool(trend.get('strong'))
             if strong: out["repeatability_strong_sessions"]+=1
             ratio=(rw/ftp) if rw is not None and ftp and ftp>0 else None
             sig=_v81_repeatability_signature({"reps":rep.get("reps"),"interval_secs":rep.get("interval_secs"),"recovery_secs":rep.get("recovery_secs")})
@@ -22462,7 +22540,10 @@ def _v125_latest_activity_feedback(blocks, achievements, evidence_ledger=None, n
     if rep and str(truth.get('status'))=='RESOLVED':
         watts=rep.get('watts') or []
         text=f"Verified {rep.get('reps')} × {rep.get('interval_label')} at " + '/'.join(str(w) for w in watts) + ' W.'
-        if rep.get('first_to_last_decay_pct') is not None:
+        trend = _nova_micro_trend(rep)
+        if trend is not None:
+            text += ' ' + _nova_trend_description(trend)
+        elif rep.get('first_to_last_decay_pct') is not None:
             text+=f" First-to-last power fade: {rep['first_to_last_decay_pct']}%."
         verdict='VERIFIED'
     elif partial:
@@ -22558,6 +22639,9 @@ def _v4879_completed_quality_review_text(review):
     first = f"Today's {review.get('name') or 'quality session'} was {reps} × {dur} at {power_list} W"
     if avg is not None:
         first += f" (avg {float(avg):.0f} W, {int(spread or 0)} W spread)"
+    trend = _nova_micro_trend(rep)
+    if trend is not None:
+        end_phrase = _nova_trend_description(trend).rstrip('.')
     first += f"; {end_phrase}."
     sentences = [first]
     target = review.get("target_from_note") or {}
@@ -22629,6 +22713,9 @@ def _v4881_completed_quality_stage_meaning(review, adaptive_roadmap=None):
     if not review:
         return ""
     rep = review.get("repeatability") or {}
+    trend = _nova_micro_trend(rep)
+    if trend is not None:
+        return _nova_trend_description(trend)
     road = adaptive_roadmap or {}
     stage = road.get("stage") or {}
     stage_code = str(stage.get("code") or "").upper()
@@ -27879,6 +27966,7 @@ def ask_ai_analysis(data_text, metrics, coach_clock, week_memory, planning_conte
         "SLEEP RULE: sleep duration is interpreted primarily against THE LAB's adaptive 42-day weekday/weekend habitual sleep opportunity. Any manual sleep reference is visible context only, NOT the daily penalty target. Q1/Q2 sleep quality remains a high-priority recovery signal and can partially offset a modest shortfall versus habitual opportunity; severe or accumulating short sleep still matters.\n\n"
         "TRAINING RHYTHM RULE: 14-day recent behavior is blended with 42-day established rhythm and 90-day longer-term context. When RHYTHM is ADAPTING, recent sustained behavior is intentionally weighted more strongly. Treat learned dates/times as probabilities, not promises. Never add an AM/PM opportunity that Python did not provide. A same-day second session exists only when Python explicitly exposes SAME_DAY_SECOND; a future second session exists only when Python explicitly exposes RHYTHM_SECOND from athlete-specific double-session evidence. Athlete Context is descriptive and must NEVER override the deterministic rhythm for timing/frequency. Historical duration context is a personal reference, not a hard cap; shape duration around recovery, goal, session purpose and the athlete's learned volume. There is no universal 60-minute workout limit.\n\n"
         "DAILY LOG RULE: the 1–10 rating/comment is subjective retrospective context. Candidate activity links only tell you what completed work may relate to the note; connect the note to an activity only when wording/timing reasonably supports it. A Daily Log NEVER creates a future training opportunity. A high rating does not justify adding an extra workout; a poor rating may justify shortening, softening or skipping an already-valid opportunity.\n\n"
+        "For 30/15 sets use verified set trends only. Never infer fatigue from individual transitions, spread or first-to-last watts. Keep target counts separate from structure and progression.\n"
         "COMPLETED QUALITY REVIEW RULE: when PREVIOUS TRAINING BLOCK FACTS contains REP= data for a just-completed repeated quality session, evaluate those actual reps explicitly and integrate any same-session Daily Log. Activity decoupling/drift is NOT rep-to-rep power decay; never use a decoupling percentage as first-to-last interval decay. Keep measured interval facts separate from the athlete's subjective note.\n\n"
         "REPORT SUBSTANCE RULE: correctness alone is not enough. When meaningful new evidence exists, explain what happened, what it means for the athlete's current progression, and what it changes about the next decision. Do not pad with generic motivation, but do not compress away the interpretation that makes the Snapshot useful. A same-day subjective note that is credibly linked to completed training should inform the interpretation without overriding measured facts.\n\n"
         "DETERMINISTIC ENGINE RULE: TRAINING STATE, TRAINING DIRECTION, TRAINING RHYTHM, PHYSIOLOGICAL STATE, AEROBIC EFFICIENCY/DURABILITY and POWER MODEL entries in DATA are computed by Python. Use them as structured context and explain them when relevant; do not silently relabel a health-driven load drop as tapering, and do not treat CP/W\u2032 field estimates as laboratory measurements.\n\n"
@@ -29803,6 +29891,7 @@ def analyze():
             microcycle_ledger, training_direction.get("started_on"), now=get_rome_now(),
             observed_blocks=progression_training_blocks)
         data['quality_intent_reconciliation'] = _booking_observation
+        data = _nova_project_saved_match(data)
         # R196.9.16 shadow-only exact references in the already-fetched history.
         try:
             data['execution_reference_coverage'] = _v196916_execution_reference_coverage(
@@ -32686,6 +32775,10 @@ def _v131_latest_severe_quality_guard(previous_blocks, performance_evidence=None
     reps = _rhythm_num(rep.get("reps")); secs = _rhythm_num(rep.get("interval_secs")); avg = _rhythm_num(rep.get("avg_watts"))
     decay = _rhythm_num(rep.get("first_to_last_decay_pct"))
     strong = bool((decay is not None and decay <= 3.0) or str((((latest.get("execution_quality") or {}).get("degradation") or {}).get("label") or "")).upper() in {"EXCELLENT","GOOD","STABLE"})
+    trend = _nova_micro_trend(rep)
+    if trend is not None:
+        strong = bool(trend.get('strong'))
+        decay = trend.get('decay_pct')
     pb = _v131_pb_for_activity(performance_evidence, latest.get("activity_id"), secs)
     pb_w = _rhythm_num((pb or {}).get("watts"))
     repeated_vs_pb = (float(avg) / float(pb_w)) if avg is not None and pb_w and pb_w > 0 else None
@@ -38088,6 +38181,10 @@ def _v131_latest_severe_quality_guard(previous_blocks, performance_evidence=None
             str((((block.get("execution_quality") or {}).get("degradation") or {}).get("label") or "")).upper() in {"EXCELLENT","GOOD","STABLE"} or
             (execution_score is not None and execution_score >= 8)
         )
+        trend = _nova_micro_trend(rep)
+        if trend is not None:
+            strong = bool(trend.get('strong'))
+            decay = trend.get('decay_pct')
         if not (strong and reps >= 2 and secs >= 180):
             continue
         candidates.append((str(block.get("date") or ""), block, fb, age_days))
@@ -39021,6 +39118,8 @@ def _v155_main_set_adherence(block, plan):
         lab = "EXCELLENT" if idx <= 1 else "STABLE" if idx <= 3 else "MODERATE FADE" if idx <= 6 else "HIGH FADE"
         late = statistics.mean(watts[-2:]); early = statistics.mean(watts[:2])
         degradation = {"index_pct": idx, "label": lab, "first_to_last_pct": round(decay,1), "cv_pct": round(cv,1), "late_retention_pct": round(late/early*100.0,1) if early else None}
+    if _nova_micro_trend((block or {}).get('repeatability') or {}) is not None:
+        degradation = None
     return {
         "adherence": {
             "available": score is not None,
@@ -39116,22 +39215,39 @@ def _v156_execution_history_link(block, ledger=None):
     wid = str(rec.get("nova_workout_id") or "").strip()
     cid = str(rec.get("canonical_plan_id") or "").strip()
     plans = [dict(x) for x in (led.get("prescription_history") or []) if isinstance(x, dict)]
-    plan = None
-    if fp:
-        for row in plans:
-            rfp = str(row.get("prescription_fingerprint") or _v136_prescription_fingerprint(row))
-            if rfp == fp:
-                plan = row; break
-    if plan is None and (wid or cid):
-        for row in reversed(plans):
-            if wid and str(_v146_plan_identity(row) or "") == wid:
-                plan = row; break
-            if cid and str(row.get("nova_canonical_plan_id") or "") == cid:
-                plan = row; break
-    if plan is None:
-        # Execution history is authoritative for identity, but main-set scoring still
-        # requires the actual prescribed mechanics. Do not invent them.
+    # A reusable workout ID identifies a template, never a particular issuance.
+    # An explicit fingerprint must resolve. For legacy rows require a unique
+    # match and independent evidence of the scheduled occurrence.
+    for rank, other in matches[1:]:
+        if rank == matches[0][0] and any(other.get(k) != rec.get(k) for k in
+                ('prescription_fingerprint','nova_workout_id','canonical_plan_id','planned_date','actual_date')):
+            return None
+    day = str(rec.get('planned_date') or '')[:10]
+    actual = str(rec.get('actual_date') or '')[:10]
+    if actual and b.get('date') and actual != str(b['date'])[:10]:
         return None
+    candidates = []
+    for row in plans:
+        if fp and str(row.get('prescription_fingerprint') or _v136_prescription_fingerprint(row)) != fp:
+            continue
+        if wid and str(_v146_plan_identity(row) or '') != wid:
+            continue
+        if cid and str(row.get('nova_canonical_plan_id') or '') != cid:
+            continue
+        if day and str(row.get('date') or '')[:10] != day:
+            continue
+        executed = str(row.get('executed_activity_id') or '').strip()
+        if executed and executed != aid:
+            continue
+        if not fp and (not (wid or cid) or not (day or executed == aid)):
+            continue
+        if str(row.get('prescription_status') or '').upper() in {'CANCELLED','WITHDRAWN'}:
+            continue
+        if row not in candidates:
+            candidates.append(row)
+    if len(candidates) != 1:
+        return None
+    plan = candidates[0]
     return {
         "plan": plan,
         "execution": rec,
@@ -39304,6 +39420,10 @@ def _v131_latest_severe_quality_guard(previous_blocks, performance_evidence=None
     decay = _num(rep.get("first_to_last_decay_pct"))
     deg_label = str((((latest.get("execution_quality") or {}).get("degradation") or {}).get("label") or "")).upper()
     strong = bool((decay is not None and decay <= 3.0) or deg_label in {"EXCELLENT", "GOOD", "STABLE"})
+    trend = _nova_micro_trend(rep)
+    if trend is not None:
+        strong = bool(trend.get('strong'))
+        decay = trend.get('decay_pct')
     wbal = latest.get("wbal") or {}; meta = latest.get("metabolic_profile") or {}
     dep = _num(wbal.get("max_depletion_pct")); min_pct = _num(wbal.get("min_wbal_pct"))
     wbal_severe = bool((dep is not None and dep >= 90.0) or (min_pct is not None and min_pct <= 10.0))
@@ -51707,6 +51827,8 @@ def _v146_match_plan_block(plan, block, allow_fulfilled=True):
             return None
         if not str(p.get('date') or '')[:10] or str(p.get('date') or '')[:10]!=str(b.get('date') or '')[:10]:
             return None
+        if not _inc095_verified_micro_block(b):
+            return None
         truth=b.get('activity_truth') or {};rep=b.get('repeatability') or {}
         n=int(tpl.get('reps_per_set') or 0)
         rest=_num(observed.get('set_recovery_s'))
@@ -51800,6 +51922,9 @@ def _v196912_raw_30_15_adherence(block, ledger):
     tpl=next((t for t in _NOVA_WORKOUT_LIBRARY if t.get('id')==template_id),None)
     if not tpl or str(tpl.get('pattern') or '').upper()!='MICRO_30_15':
         return None
+    if (tpl.get('sets') != expected_sets or tpl.get('work_s') != 30 or tpl.get('float_s') != 15
+            or not _inc095_verified_micro_block(block)):
+        return None
     expected_per_set=int(tpl.get('reps_per_set') or 0)
     expected_total=expected_per_set*expected_sets
     if not 8<=expected_per_set<=24:
@@ -51821,6 +51946,9 @@ def _v196912_raw_30_15_adherence(block, ledger):
             str(p.get("prescription_status") or "").upper() == "FULFILLED" and
             str(p.get("executed_activity_id") or "") == aid and
             _v146_causally_eligible(p, block, explicit_identity=False)):
+        return None
+    matched = _v146_match_plan_block(p, block, allow_fulfilled=True)
+    if not matched or matched.get('basis') != expected_basis:
         return None
     truth = block.get("activity_truth") or {}
     observed = block.get("micro_30_15_observed") or {}
@@ -51888,6 +52016,7 @@ def _v196912_raw_30_15_adherence(block, ledger):
         "prescribed_power_high_w": float(high) if valid_band else None,
         "power_band_rule": "STRICT_PRESCRIBED_RANGE_OR_EXPLORATORY_NO_INVENTED_TARGET",
     }
+    power['set_trend'] = _nova_micro_trend(rep) or None
     adherence = {
         "available": True, "schema": R183_SCHEMA,
         "source_schema": R196912_SCHEMA, "score": None,
@@ -51919,6 +52048,9 @@ def _v196912_raw_30_15_adherence(block, ledger):
 
 def _v492_execution_quality(block, ledger=None):
     out = _r196912_adherence_baseline(block, ledger)
+    trend = _nova_micro_trend((block or {}).get('repeatability') or {})
+    if trend is not None and isinstance(out, dict):
+        out = dict(out, degradation=None, set_trend=trend or None)
     # Preserve established adherence, including all longer-workout families.
     if not isinstance(out, dict) or ((out.get("adherence") or {}).get("available")):
         return out
@@ -67544,6 +67676,12 @@ def _v4879_repeatability_stats(intervals, source=None):
         or type(rest.get('average_watts')) not in (int,float)
         or not math.isfinite(rest['average_watts'])):
         return original
+    # Verify chronological set membership before comparing like windows.
+    if any(r.get('set') != i//n+1 or r.get('rep_in_set') != i%n+1
+           or r.get('end_time') != r.get('start_time')+30
+           or (i%n and r.get('start_time') != works[i-1].get('end_time')+15)
+           for i,r in enumerate(works)):
+        return original
     return dict(original,pattern='MICRO_30_15',float_s=15,work_s=30,
         recovery_observation_complete=True,
         recovery_pair_count=len(works)-1,
@@ -67658,6 +67796,8 @@ def _inc095_micro_band(template, evidence_ledger=None, as_of_date=None, dimensio
             or len(repeated)!=2*count or any(not 70<=w<=1200 or not math.isfinite(w) for w in repeated)
             or abs(observed_mean-avg)>.65 or abs(observed_cv-cv)>.6
             or not str(e.get('activity_id') or '').strip()):continue
+        if not (_nova_set_trend(observed_watts, count) or {}).get('strong'):
+            continue
         supported.append((age,str(e['activity_id']),e,avg))
     supported.sort(key=lambda x:(x[0],x[1]))
     if not supported:return None
@@ -74193,6 +74333,32 @@ def _inc166_reconcile_week_memory(week_memory, previous_training_blocks):
     return out
 
 
+def _nova_project_saved_match(data):
+    feedback = data.get('latest_activity_feedback') or {}
+    if not isinstance(feedback, dict) or feedback.get('prescription_link_status') != 'UNLINKED':
+        return data
+    aid = str(feedback.get('activity_id') or '').strip()
+    observation = data.get('quality_intent_reconciliation') or {}
+    index = observation.get('by_activity') if isinstance(observation,dict) else None
+    row = index.get(aid) if aid and isinstance(index,dict) else None
+    match = None
+    if (isinstance(row,dict) and row.get('state') == 'OBSERVED_AFTER_SAVED_AVAILABILITY'
+            and row.get('activity_id') == aid and row.get('intent_local_date')
+            and row['intent_local_date'] == feedback.get('date')
+            and row.get('observational_only') is True and row.get('adherence_created') is False
+            and feedback.get('structure_status') == 'VERIFIED' and row.get('workout_id')
+            and isinstance(row.get('archived_workout'),dict) and row.get('observed_reps')):
+        match = dict(workout_id=row['workout_id'], title=row['archived_workout'].get('title') or row['workout_id'],
+                     reps=row['observed_reps'], activity_id=aid, observational_only=True)
+    if feedback.get('saved_plan_match') == match:
+        return data
+    updated = dict(feedback)
+    updated.pop('saved_plan_match', None)
+    if match:
+        updated['saved_plan_match'] = match
+    return dict(data, latest_activity_feedback=updated)
+
+
 def _v4891_prepare_snapshot_for_ui(data):
     existing = _INC166_UI_BEFORE(data)
     if not isinstance(existing, dict):
@@ -74206,7 +74372,7 @@ def _v4891_prepare_snapshot_for_ui(data):
     card = out.get('nova_card3_workout_view') or {}
     if out.get('nova_r142_plan_ui') and (card.get('verified_offer') is True or card.get('verified_future_plan') is True):
         out = dict(out, nova_r142_plan_ui=_r142_card_copy(out))
-    return out
+    return _nova_project_saved_match(out)
 
 
 APP_VERSION += ' · INC166 WEEK MEMORY VERIFIED FAMILY CONSISTENCY · LEGACY VIEW REPAIR'
@@ -74642,6 +74808,8 @@ def _r142_report_binding(report, owner_id, target=None, prepared=None):
 APP_VERSION += ' · INC178 R14 CARD3 SAVED DOSE BINDING (OFFLINE NO-GO)'
 APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT · INC179 SAVED QUALITY CONTINUITY'
 
+
+APP_VERSION += ' · INC180 SET CONSISTENCY + SAVED WORKOUT FEEDBACK'
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
