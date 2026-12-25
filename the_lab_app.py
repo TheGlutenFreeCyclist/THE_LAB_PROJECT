@@ -60272,6 +60272,27 @@ def _r196966_recent_exposures(evidence_ledger, candidate_date):
     return found
 
 
+def _nova_shorter_verified_micro(template, exposure, ledger, day):
+    """Allow a distinct, previously measured smaller dose to enter ranking only."""
+    if exposure['days_before_candidate'] < 2 or template.get('sets') != 2:
+        return False
+    events = ((ledger or {}).get('repeatability') or {}).get('events') or []
+    recent = next((r for r in events if isinstance(r,dict)
+                   and r.get('activity_id') == exposure['activity_id']), None)
+    if (not recent or recent.get('date') != exposure['date']
+            or recent.get('reps') != exposure['observed_reps']
+            or not _inc178_r13_verified_raw_micro_rank_event(recent, ledger, day)):
+        return False
+    band = _inc095_micro_band(template, ledger, day)
+    if not band or band['evidence_age_days'] <= 7 or band['activity_id'] == exposure['activity_id']:
+        return False
+    source = next((r for r in events if isinstance(r,dict)
+                   and r.get('activity_id') == band['activity_id']), None)
+    return bool(_inc178_r13_verified_raw_micro_rank_event(source, ledger, day)
+                and band['observed_set_recovery_seconds'] == template['set_recovery_s']
+                and band['high_watts'] * band['reps'] < float(recent['avg_watts']) * recent['reps'])
+
+
 def _r196966_named_exposure(workout, evidence_ledger, candidate_date):
     if not isinstance(workout, dict):
         return None
@@ -60306,6 +60327,9 @@ def _r196966_named_exposure(workout, evidence_ledger, candidate_date):
             reliable_micro_dose = exposure['observed_reps'] >= 16
             if (exposure['source'] == 'ICU_RAW_WATTS_30_15' and
                     same_cadence and reliable_micro_dose and candidate_dose > 0):
+                if (candidate_dose < exposure['observed_reps']
+                        and _nova_shorter_verified_micro(template, exposure, evidence_ledger, candidate_date)):
+                    continue  # Other recent observations may still veto this candidate.
                 return dict(exposure, workout_id=wid,
                     type='RECENT_VERIFIED_30_15_STIMULUS_FAMILY',
                     matched_family='MICRO_30_15',
@@ -60480,7 +60504,7 @@ def _nova_r196956_build_offer(rows,prescription,prior,decision,clock,road,
         if blocked:
             audit.update(recent_exposure_exclusions=blocked,
                          recent_exposure_exclusion_schema=R196968_SCHEMA,
-                         recent_exposure_policy='VERIFIED_30_15_FAMILY_COOLDOWN_OR_EXACT_MATCH',
+                         recent_exposure_policy='VERIFIED_30_15_FAMILY_WITH_SHORTER_MEASURED_ALTERNATIVE_OR_EXACT_MATCH',
                          recent_exposure_does_not_assert_fulfillment=True)
             # R196.9.70: a recent observed exposure is supplementary evidence,
             # never authority to relabel a VALIDATE / HOLD scientific veto as
@@ -71834,19 +71858,15 @@ def _inc140_safe_card3(card, proof):
     old=card if isinstance(card,dict) else {}
     goal=str(old.get('goal_key') or '').upper()
     return dict(old, schema=INC140_SCHEMA, state='RECENT_EXPOSURE_REASSESS',
-        title='Next quality · new progression needed',workout_id=None,
+        title='Next quality · no distinct workout available',workout_id=None,
         verified_offer=False,verified_future_plan=False,planned_quality=False,
         offer_structure_only=False,direction_only=True,inc120_quality_intent=False,
         execution_authorized_by_preview=False,is_scheduled=False,
         execution_clearance='NOT_CLEARED_FOR_EXECUTION',
         structure=None,execution=None,purpose=None,phases=[],
         personalized_watts=None,power_source=None,
-        reason=('Recent resolved activity evidence triggers the shared coaching diversity policy. '
-                'A distinct candidate must pass the canonical selector and day-of checks. '
-                'This is not a physiological recovery veto or proof of prescription fulfillment.'),
-        goal_explanation=('Recent verified repeated work is recorded, but no new distinct '
-                          'hard workout has been cleared. Continue the currently issued '
-                          'easy/recovery guidance and reassess at the next Snapshot.'),
+        reason='The proposed intervals match recent training. Nova found no verified alternative for this window.',
+        goal_explanation='Follow the current session guidance. No new test or manual progression is required.',
         inc140_evidence=proof,goal_key=goal)
 
 
@@ -71884,7 +71904,7 @@ def _inc140_ui_guard(data, output):
                     and row.get('conditional') is True)]
     updated['quality_direction_fuel']=None
     direction=dict(updated.get('next_quality_direction') or {})
-    direction.update(title='Next quality · new progression needed',
+    direction.update(title='Next quality · no distinct workout available',
         referenced_canonical_template_id=None,
         source='INC140_RECENT_CANONICAL_EXPOSURE_HOLD',
         direction_only=True,is_a_prescription=False,is_scheduled=False,
@@ -74838,7 +74858,7 @@ APP_VERSION += ' · INC178 R14 CARD3 SAVED DOSE BINDING (OFFLINE NO-GO)'
 APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT · INC179 SAVED QUALITY CONTINUITY'
 
 
-APP_VERSION += ' · INC180 SET CONSISTENCY + SAVED WORKOUT FEEDBACK · INC181 AEROBIC POWER AND VERIFIED DOSE ROTATION'
+APP_VERSION += ' · INC180 SET CONSISTENCY + SAVED WORKOUT FEEDBACK · INC181 AEROBIC POWER AND VERIFIED DOSE ROTATION · INC182 VERIFIED SHORTER MICRO DOSE'
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
