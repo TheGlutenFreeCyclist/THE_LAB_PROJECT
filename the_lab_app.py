@@ -20705,7 +20705,18 @@ def _v4900_mixed_family_aerobic_contradiction(activity, family, *, require_nativ
     hr_low = _v4900_zone_low_share(a, "icu_hr_zone_times")
     high_share = _v4900_power_high_share(a)
     dec = _num(a.get("decoupling"))
-    native_aerobic = (hr_low is not None and _v4900_power_high_share(a, complete_native=True) is not None
+    native_power = _v4900_power_high_share(a, complete_native=True)
+    # Incomplete HR cannot establish drift. Require near-full power coverage,
+    # predominantly easy riding and no time above tempo before relying on power alone.
+    if native_power is not None and avg_ratio is not None and 0 < avg_ratio <= 0.78:
+        moving = _num(a.get("moving_time") or a.get("elapsed_time"))
+        zones = _zone_secs(a.get("icu_zone_times"))[:7]
+        if (sum(_zone_secs(a.get("icu_hr_zone_times")) or []) < 0.80 * moving
+                and 0.95 * moving <= sum(zones) <= 1.05 * moving
+                and sum(zones[:2]) > sum(zones[2:]) and not sum(zones[3:])
+                and not (a.get("_tl_fulfilled_quality") or {}).get("verified")):
+            return True
+    native_aerobic = (hr_low is not None and native_power is not None
                       and sum(_zone_secs(a.get("icu_zone_times"))[3:7]) < 60
                       and 0.80 <= sum(_zone_secs(a.get("icu_hr_zone_times"))) / _num(a.get("moving_time") or a.get("elapsed_time")) <= 1.10)
     return bool(
@@ -60357,6 +60368,24 @@ def build_nova_prescription(nova_decision, coach_clock, adaptive_roadmap=None,
         target = next((str(s.get('date') or '')[:10] for s in slots
                        if isinstance(s,dict) and s.get('date')), '')
     blocked = _r196966_producer_exclusions(evidence_ledger,target,goal)
+    # Keep the four-day family cooldown. Apply the existing seven-day repeat
+    # guard to the exact measured dose before ranking, including timing retries.
+    if target and not _nova_booked_slot(coach_clock, adaptive_roadmap, nova_decision):
+        for row in ((evidence_ledger or {}).get('repeatability') or {}).get('events') or []:
+            if not isinstance(row, dict) or row.get('pattern') != 'MICRO_30_15':
+                continue
+            try:
+                age = (date.fromisoformat(target) - date.fromisoformat(str(row.get('date'))[:10])).days
+            except ValueError:
+                continue
+            if 0 <= age <= 7 and _inc178_r13_verified_raw_micro_rank_event(row, evidence_ledger, target):
+                blocked.update(t['id'] for t in _NOVA_WORKOUT_LIBRARY
+                    if t.get('goal') == goal and t.get('pattern') == 'MICRO_30_15'
+                    and t.get('sets') == row.get('sets')
+                    and t.get('reps_per_set') == row.get('reps_per_set')
+                    and t.get('work_s') == row.get('interval_secs')
+                    and t.get('float_s') == row.get('float_s')
+                    and abs(t['set_recovery_s'] - row['set_recovery_s']) <= 90)
     old = _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.get()
     token = _NOVA_QUALITY_CANDIDATE_EXCLUSIONS.set(frozenset(set(old) | blocked))
     try:
@@ -74809,7 +74838,7 @@ APP_VERSION += ' · INC178 R14 CARD3 SAVED DOSE BINDING (OFFLINE NO-GO)'
 APP_VERSION += ' · INC178 R15 FUTURE C07 VISIBLE DOSE ALIGNMENT · INC179 SAVED QUALITY CONTINUITY'
 
 
-APP_VERSION += ' · INC180 SET CONSISTENCY + SAVED WORKOUT FEEDBACK'
+APP_VERSION += ' · INC180 SET CONSISTENCY + SAVED WORKOUT FEEDBACK · INC181 AEROBIC POWER AND VERIFIED DOSE ROTATION'
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
